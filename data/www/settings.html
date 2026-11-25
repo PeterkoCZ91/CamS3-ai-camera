@@ -122,6 +122,16 @@
                         </div>
                         <small data-i18n="settings.ae_level.hint">-2 = darker, +2 = brighter</small>
                     </div>
+                    <div class="fg">
+                        <label for="ae_metering" data-i18n="settings.ae_metering">Exposure metering</label>
+                        <select id="ae_metering">
+                            <option value="0" data-i18n="settings.ae_metering.avg">Whole frame (average)</option>
+                            <option value="1" data-i18n="settings.ae_metering.centre">Centre</option>
+                            <option value="2" data-i18n="settings.ae_metering.upper">Upper centre</option>
+                            <option value="3" data-i18n="settings.ae_metering.lower">Lower centre</option>
+                        </select>
+                        <small data-i18n="settings.ae_metering.hint">Expose for the area where the subject stands, so a bright background does not turn a face into a silhouette (OV3660 only)</small>
+                    </div>
                     <div class="fg" id="aec_manual_group" style="display:none">
                         <label for="aec_value" data-i18n="settings.manual_exposure">Manual Exposure (0-1200)</label>
                         <div class="range-wrap">
@@ -535,6 +545,7 @@
         setVal('denoise', d.denoise); updBadge('denoise');
         setChk('aec', d.aec);
         setVal('ae_level', d.ae_level); updBadge('ae_level');
+        setVal('ae_metering', d.ae_metering || 0);
         setVal('aec_value', d.aec_value); updBadge('aec_value');
         setChk('agc', d.agc);
         setVal('agc_gain', d.agc_gain); updBadge('agc_gain');
@@ -620,6 +631,7 @@
             denoise: getVal('denoise'),
             aec: getChk('aec'),
             ae_level: getVal('ae_level'),
+            ae_metering: getVal('ae_metering'),
             aec_value: getVal('aec_value'),
             agc: getChk('agc'),
             agc_gain: getVal('agc_gain'),
