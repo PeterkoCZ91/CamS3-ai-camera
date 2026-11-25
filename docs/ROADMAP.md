@@ -30,10 +30,6 @@ internal RAM. Measured on a camera, free internal heap fell from ~103 kB (2.1.0)
    Impulse with the existing person-detection pipeline (`docs/fomo_setup.md`) and
    run it through `src/person_detection.cpp`. Removes the dead esp-dl code path.
    Done when a face event reaches A12 and Telegram on the device.
-8. **AVI recording (§6).** Add a recorder task that drives `avi_writer.cpp` from
-   the ring buffer to `/recordings` on SD, triggered by motion/person events and
-   `POST /record`. Write a real `idx1` index (or drop `AVIF_HASINDEX`), emit
-   `recording_started/stopped` events, report a live `is_recording`.
 
 ## Phase 3: security hardening
 
@@ -73,6 +69,12 @@ Skipped on purpose when the review findings were fixed; none blocks a release.
   the A12 contract).
 
 ## Not planned
+
+- AVI recording on the camera (§6): the board has no SD card in the intended setup,
+  and the A12 companion already produces H.264 clips with a pre-roll buffer from the
+  detection stream and sends them to Telegram. A camera-side recorder would write
+  MJPEG (much larger, not playable inline in Telegram) and only helps when Wi-Fi or
+  the companion is down. `/record` keeps returning 501.
 
 - Microphone/audio, RTSP, light sensor (§16): the board has no hardware or the
   cost is out of proportion. A12 settings stay as documented.
