@@ -44,9 +44,33 @@ internal RAM. Measured on a camera, free internal heap fell from ~103 kB (2.1.0)
 
 ## Phase 4: image quality
 
-11. **Backlit faces (§15).** Use the person/face box as the auto-exposure region
-    (or a fixed lower-centre ROI) so subjects against a bright background are
-    exposed correctly. Hardware fix (front light) stays the real answer.
+11. **(in progress) Backlit faces (§15).** First step shipped in Unreleased:
+    `ae_metering` (Settings > Exposure) weights the OV3660 auto-exposure zones
+    (ISP registers 0x5688-0x568F) toward the centre, upper centre or lower centre of
+    the frame; the register writes are verified by read-back at `/api/sensor`.
+    **Not yet measured** on a daylight scene (first test was at night, mean luma
+    ~6/255). Done when, with a person in front of a bright wall, one of the modes
+    lifts the face luminance clearly above the average-metering value (§15 saw
+    35-51/255) without clipping the background, on `/frame` snapshots.
+    Open questions: the camera is usually mounted flipped (`vflip`), so check
+    whether "upper" and "lower" are swapped; whether an external consumer (A12) should
+    be able to send a subject box so the weights follow the person (needs a small API,
+    only worth building if the fixed zones prove too coarse). A front light stays the
+    real answer.
+
+## Backlog from the 2026-11 code review (small, unscheduled)
+
+Skipped on purpose when the review findings were fixed; none blocks a release.
+
+- Port 81 serves one streaming client at a time (`MAX_STREAM_CLIENTS` is dead code):
+  document it or move to a multi-client design.
+- Telegram chat auth checks `chat.id` only; in a group anyone can call `/restart`.
+  Add a `from.id` allow-list.
+- `[env:ci]` duplicates `build_flags`; a flag added to the main env does not reach CI.
+- Gallery pagination in the UI; shared `String` secrets without a lock; a camera
+  sensor read outside the capture task during reinit.
+- Unauthenticated `/api/status` and `/ws` expose the default-password flag (kept for
+  the A12 contract).
 
 ## Not planned
 
