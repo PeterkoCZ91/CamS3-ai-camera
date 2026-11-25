@@ -311,6 +311,7 @@ static String buildStatusJson() {
     doc["sharpness"]     = appConfig.camera.sharpness;
     doc["denoise"]       = appConfig.camera.denoise;
     doc["ae_level"]      = appConfig.camera.ae_level;
+    doc["ae_metering"]   = appConfig.camera.ae_metering;
     doc["aec_value"]     = appConfig.camera.aec_value;
     doc["agc_gain"]      = appConfig.camera.agc_gain;
     doc["gainceiling"]   = appConfig.camera.gainceiling;
@@ -699,6 +700,7 @@ static void handleApiSettings(AsyncWebServerRequest* request, uint8_t* data, siz
     if (ok("sharpness", doc["sharpness"].is<int>()))    { appConfig.camera.sharpness    = clampInt(doc["sharpness"], -3, 3);     needCameraApply = true; }
     if (ok("denoise", doc["denoise"].is<int>()))      { appConfig.camera.denoise      = clampInt(doc["denoise"], 0, 8);        needCameraApply = true; }
     if (ok("ae_level", doc["ae_level"].is<int>()))     { appConfig.camera.ae_level     = clampInt(doc["ae_level"], -2, 2);      needCameraApply = true; }
+    if (ok("ae_metering", doc["ae_metering"].is<int>())) { appConfig.camera.ae_metering = clampInt(doc["ae_metering"], 0, 3);   needCameraApply = true; }
     if (ok("aec_value", doc["aec_value"].is<int>()))    { appConfig.camera.aec_value    = clampInt(doc["aec_value"], 0, 1200);   needCameraApply = true; }
     if (ok("agc_gain", doc["agc_gain"].is<int>()))     { appConfig.camera.agc_gain     = clampInt(doc["agc_gain"], 0, 30);      needCameraApply = true; }
     if (ok("gainceiling", doc["gainceiling"].is<int>()))  { appConfig.camera.gainceiling  = clampInt(doc["gainceiling"], 0, 6);    needCameraApply = true; }

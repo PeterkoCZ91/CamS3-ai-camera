@@ -5,6 +5,9 @@ All notable changes to this firmware. Versions follow semantic versioning, where
 
 ## [Unreleased]
 
+### Added
+- **`ae_metering`** (0-3, default 0): weights the OV3660 auto-exposure zones (ISP registers 0x5688-0x568F) so a subject standing in the centre, upper-centre or lower-centre of the frame sets the exposure instead of a bright background. 0 keeps the plain frame average. Settable through `POST /api/settings`; the written registers can be read back at `GET /api/sensor`. Only the OV3660 is touched. Whether it lifts a backlit face is not yet measured on a daylight scene (see `docs/known_issues.md` section 15).
+
 ## [2.3.0] — 2026-11-20
 
 Upgrade over the air needs the **filesystem image** too (the settings page gained two

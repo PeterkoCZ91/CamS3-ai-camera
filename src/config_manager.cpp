@@ -256,6 +256,7 @@ void sanitizeConfig() {
     c.camera.sharpness    = sClampI(c.camera.sharpness, -3, 3);
     c.camera.denoise      = sClampI(c.camera.denoise, 0, 8);
     c.camera.ae_level     = sClampI(c.camera.ae_level, -2, 2);
+    c.camera.ae_metering  = sClampI(c.camera.ae_metering, 0, 3);
     c.camera.aec_value    = sClampI(c.camera.aec_value, 0, 1200);
     c.camera.agc_gain     = sClampI(c.camera.agc_gain, 0, 30);
     c.camera.gainceiling  = sClampI(c.camera.gainceiling, 0, 6);
@@ -356,6 +357,7 @@ bool loadConfig() {
         appConfig.camera.sharpness    = cam["sharpness"]     | d.sharpness;
         appConfig.camera.denoise      = cam["denoise"]       | d.denoise;
         appConfig.camera.ae_level     = cam["ae_level"]      | d.ae_level;
+        appConfig.camera.ae_metering  = cam["ae_metering"]   | d.ae_metering;
         appConfig.camera.aec_value    = cam["aec_value"]     | d.aec_value;
         appConfig.camera.agc_gain     = cam["agc_gain"]      | d.agc_gain;
         appConfig.camera.gainceiling  = cam["gainceiling"]   | d.gainceiling;
@@ -507,6 +509,7 @@ bool saveConfig() {
     cam["sharpness"]     = appConfig.camera.sharpness;
     cam["denoise"]       = appConfig.camera.denoise;
     cam["ae_level"]      = appConfig.camera.ae_level;
+    cam["ae_metering"]   = appConfig.camera.ae_metering;
     cam["aec_value"]     = appConfig.camera.aec_value;
     cam["agc_gain"]      = appConfig.camera.agc_gain;
     cam["gainceiling"]   = appConfig.camera.gainceiling;
@@ -703,6 +706,35 @@ void resetConfig() {
     logCapture("[%s] Config reset to defaults\n", TAG);
 }
 
+// Auto-exposure metering window. The OV3660 ISP averages luminance over a 4x4 grid
+// of zones and weights each zone with a 4-bit value held in 0x5688..0x568F (two
+// zones per register, even zone in the low nibble, row-major from the top-left).
+// The reset value 0x11 everywhere is plain frame average, which is exactly what
+// leaves a face dark against a bright wall: the wall dominates the mean. Raising the
+// weight of the zones where the subject stands makes the sensor expose for them.
+// The register map follows the OV5640 family and is checked on the device by
+// reading the registers back (GET /api/sensor); only OV3660 is touched.
+// Zone numbers:   0  1  2  3 / 4  5  6  7 / 8  9 10 11 / 12 13 14 15
+static void applyAeMetering(sensor_t* s) {
+    if (s->id.PID != OV3660_PID || !s->set_reg) return;
+    uint8_t w[16];
+    for (int i = 0; i < 16; i++) w[i] = 1;
+    static const uint8_t centre[]      = {5, 6, 9, 10};
+    static const uint8_t upperCentre[] = {1, 2, 5, 6};
+    static const uint8_t lowerCentre[] = {9, 10, 13, 14};
+    const uint8_t* hot = nullptr;
+    switch (appConfig.camera.ae_metering) {
+        case 1: hot = centre; break;
+        case 2: hot = upperCentre; break;
+        case 3: hot = lowerCentre; break;
+        default: break;
+    }
+    if (hot) for (int i = 0; i < 4; i++) w[hot[i]] = 8;
+    for (int r = 0; r < 8; r++) {
+        s->set_reg(s, 0x5688 + r, 0xFF, (w[2 * r + 1] << 4) | w[2 * r]);
+    }
+}
+
 void applyConfigToCamera(bool applyFrameSize) {
     sensor_t* s = esp_camera_sensor_get();
     if (!s) {
@@ -773,6 +805,8 @@ void applyConfigToCamera(bool applyFrameSize) {
         s->set_aec2(s, 1);
         s->set_gainceiling(s, (gainceiling_t)constrain(appConfig.camera.gainceiling + 1, 0, 6));
     }
+
+    applyAeMetering(s);
 
     logCapture("[%s] Camera settings applied\n", TAG);
 }

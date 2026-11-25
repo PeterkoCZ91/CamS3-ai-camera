@@ -529,7 +529,7 @@ it to about 108/255.
 
 ### Workaround
 
-Use manual exposure for a fixed scene. It does not adapt to day and night. The real fix
+Try `ae_metering` 1-3 (centre / upper-centre / lower-centre weighting of the auto-exposure zones, OV3660 only). The register writes are verified by read-back; the effect on a backlit face is not yet measured. Otherwise use manual exposure for a fixed scene. It does not adapt to day and night. The real fix
 is front lighting on the subject.
 
 ## 16. Sibling-API gaps and A12 settings

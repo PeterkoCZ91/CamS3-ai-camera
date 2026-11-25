@@ -89,6 +89,7 @@ struct CameraSettings {
     int sharpness     = 2;     // -3 to 3
     int denoise       = 0;     // 0 to 8
     int ae_level      = 0;     // -2 to 2
+    int ae_metering   = 0;     // 0 average, 1 centre, 2 upper-centre, 3 lower-centre (OV3660 AE zone weights)
     int aec_value     = 300;   // 0 to 1200
     int agc_gain      = 0;     // 0 to 30
     int gainceiling   = 0;     // 0 to 6
