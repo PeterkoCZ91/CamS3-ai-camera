@@ -310,7 +310,7 @@ static void healthWatchdog() {
         #endif
         logCapture("[%s] Perf:"
                    #ifdef INCLUDE_MOTION_DETECT
-                   " motion_events=%lu changed=%.1f%% bright=%.0f night=%d decode=%lums analysis=%lums"
+                   " motion_events=%lu changed=%.1f%% bright=%.0f night=%d decode=%lums decode_wait=%lums analysis=%lums"
                    #endif
                    #ifdef INCLUDE_PERSON_DETECT
                    " person_events=%lu tracks=%d infer=%lums last=%s"
@@ -320,7 +320,7 @@ static void healthWatchdog() {
                    #ifdef INCLUDE_MOTION_DETECT
                    , getMotionEventCount(), mdi.changed_pct, mdi.avg_brightness,
                    mdi.night_mode ? 1 : 0, (unsigned long)mdi.decode_ms,
-                   (unsigned long)mdi.analysis_ms
+                   (unsigned long)mdi.decode_wait_ms, (unsigned long)mdi.analysis_ms
                    #endif
                    #ifdef INCLUDE_PERSON_DETECT
                    , getPersonEventCount(), getPersonDetectResult().track_count,
@@ -538,7 +538,13 @@ void setup() {
     motionDetectSetSemaphore(motionCascadeSem);
     #endif
     if (motionOk) {
-        xTaskCreatePinnedToCoreWithCaps(motionDetectTask, "motion", 6144, NULL, 3, NULL, 0,
+        // Core 1, not 0: /api/tasks on a QXGA camera streaming to A12 showed core 0
+        // at ~98 % busy (wifi, lwIP "tiT", cam_task, stream httpd) and core 1 ~77 %
+        // idle. Pinned to core 0, the JPG_SCALE_8X decode took 1.4-1.7 s with zero
+        // lock wait — pure CPU starvation — so motion ran at ~0.6 Hz. On core 1 it
+        // shares only with the capture task, which has the higher priority (6 > 3)
+        // and so is never delayed by a decode.
+        xTaskCreatePinnedToCoreWithCaps(motionDetectTask, "motion", 6144, NULL, 3, NULL, 1,
                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         logCapture("[%s] Motion detection task created\n", TAG);
     } else {
@@ -579,11 +585,17 @@ void setup() {
     logCapture("[%s] Timelapse task created\n", TAG);
     #endif
 
-    // NTP time sync + Telegram
-    #ifdef INCLUDE_TELEGRAM
-    configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org");
-    logCapture("[%s] NTP time sync configured\n", TAG);
+    // NTP time sync. Used to be configured only inside INCLUDE_TELEGRAM (for the
+    // active-hours window), so a build or install without Telegram never had wall
+    // time: event-log entries carried uptime only. Event epochs and logs need it
+    // regardless. SNTP retries on its own until Wi-Fi is up; in AP mode it is idle.
+    // The timezone is a config key (`timezone`); its default is the CET rule that
+    // used to be hardcoded here.
+    configTzTime(appConfig.tz.c_str(), NTP_SERVER);
+    logCapture("[%s] NTP time sync configured (TZ %s)\n", TAG, appConfig.tz.c_str());
 
+    // Telegram
+    #ifdef INCLUDE_TELEGRAM
     telegramInit();
     xTaskCreatePinnedToCoreWithCaps(telegramTask, "telegram", 8192, NULL, 2, NULL, 0,
                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);

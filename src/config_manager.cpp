@@ -301,46 +301,55 @@ void sanitizeConfig() {
     c.wifi.hostname.toLowerCase();
     if (!validName(c.wifi.hostname, false)) c.wifi.hostname = "cams3";
     if (!validName(c.mqtt.topic_prefix, true)) c.mqtt.topic_prefix = "cams3";
-    if (c.auth.http_user.length() == 0) c.auth.http_user = DEFAULT_HTTP_USER;
+    // Basic Auth sends "user:pass"; a ':' in the user name, a control character or an
+    // over-long value (hand-edited config.json) could never authenticate.
+    if (!httpUserValid(c.auth.http_user)) c.auth.http_user = DEFAULT_HTTP_USER;
+    if (!timezoneValid(c.tz)) c.tz = DEFAULT_TIMEZONE;
 }
 
-bool loadConfig() {
-    CfgLock lock;
-    // Always load secrets from NVS first — independent of LittleFS health.
-    // Previously secrets loaded only at the end of JSON parse; an unmountable
-    // filesystem (fresh flash, missing fs image) left WiFi creds empty forever.
-    loadSecretsFromNVS();
-
-    // Recovery: previous save was interrupted between tmp-write and rename.
-    if (!LittleFS.exists(CONFIG_FILE) && LittleFS.exists(CONFIG_FILE_TMP)) {
-        logCapture("[%s] Recovering config from .tmp\n", TAG);
-        LittleFS.rename(CONFIG_FILE_TMP, CONFIG_FILE);
-    } else if (LittleFS.exists(CONFIG_FILE_TMP)) {
-        LittleFS.remove(CONFIG_FILE_TMP);
+bool httpUserValid(const String& u) {
+    if (u.length() < 1 || u.length() > 32) return false;
+    for (size_t i = 0; i < u.length(); i++) {
+        unsigned char c = (unsigned char)u[i];
+        if (c == ':' || c < 0x20 || c == 0x7F) return false;
     }
+    return true;
+}
 
-    if (!LittleFS.exists(CONFIG_FILE) && !LittleFS.exists(CONFIG_FILE_BAK)) {
-        logCapture("[%s] No config file, using defaults (secrets already loaded from NVS)\n", TAG);
-        sanitizeConfig();
-        return false;
+bool timezoneValid(const String& tz) {
+    if (tz.length() < 3 || tz.length() > 63) return false;
+    for (size_t i = 0; i < tz.length(); i++) {
+        char c = tz[i];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                  c == '+' || c == '-' || c == ',' || c == '.' || c == '/' || c == ':' ||
+                  c == '<' || c == '>';
+        if (!ok) return false;
     }
+    return true;
+}
 
-    JsonDocument doc;
-    if (!readConfigFile(CONFIG_FILE, doc)) {
-        doc.clear();
-        // Truncated/corrupt (e.g. full filesystem or power cut): fall back to last good copy.
-        if (!readConfigFile(CONFIG_FILE_BAK, doc)) {
-            logCapture("[%s] No usable config (main and .bak), using defaults\n", TAG);
-            return false;
-        }
-        logCapture("[%s] WARNING: config.json unusable, loaded config.json.bak\n", TAG);
+void applyTimezone() {
+    String tz;
+    {
+        CfgLock lock;
+        tz = appConfig.tz;
     }
+    setenv("TZ", tz.c_str(), 1);
+    tzset();
+}
 
-    int ver = doc["version"] | 0;
-    if (ver < CONFIG_VERSION) {
-        logCapture("[%s] Config migration from v%d to v%d\n", TAG, ver, CONFIG_VERSION);
-    }
-
+// Copy a config.json-shaped document into appConfig. Shared by loadConfig() and
+// POST /api/config/restore so a restored backup is parsed exactly like the file it
+// came from. Secrets are never read from it (they live in NVS).
+//
+// fromRestore skips three identity keys a restore must not change:
+//  - auth.user: the password is not in the backup, so a backup taken under another
+//    user name (or from another camera) would pair the new name with the current
+//    password and lock the operator out of the UI and OTA.
+//  - wifi.hostname, mqtt.topic_prefix: A12 derives esp32cam/<device>/... from them;
+//    restoring another camera's backup would silently re-point its pairing.
+// Boot loading (fromRestore = false) reads all three as before.
+static void applyConfigDoc(JsonDocument& doc, bool fromRestore) {
     // Camera. Fallbacks mirror the CameraSettings struct defaults — they used to
     // differ (vflip false vs true, contrast 0 vs 1, sharpness 0 vs 2), so a config
     // written by an older build flipped the image upside down on the next boot.
@@ -376,7 +385,7 @@ bool loadConfig() {
     // WiFi (hostname only; SSID/pass in NVS)
     JsonObject wifi = doc["wifi"];
     if (wifi) {
-        appConfig.wifi.hostname = wifi["hostname"] | String("cams3");
+        if (!fromRestore) appConfig.wifi.hostname = wifi["hostname"] | String("cams3");
     }
 
     // Motion
@@ -438,7 +447,7 @@ bool loadConfig() {
         appConfig.mqtt.enabled      = mq["enabled"]      | false;
         appConfig.mqtt.server       = mq["server"]       | String("");
         appConfig.mqtt.port         = mq["port"]         | MQTT_PORT_DEFAULT;
-        appConfig.mqtt.topic_prefix = mq["topic_prefix"] | String("cams3");
+        if (!fromRestore) appConfig.mqtt.topic_prefix = mq["topic_prefix"] | String("cams3");
         appConfig.mqtt.tls_enabled  = mq["tls_enabled"]  | false;
     }
 
@@ -469,18 +478,71 @@ bool loadConfig() {
     // Auth (passwords from NVS for security).
     // csrf_required defaults to TRUE to match AuthSettings — the previous `| false`
     // silently disabled CSRF for every device that had ever saved a config.
-    appConfig.auth.http_user     = doc["auth"]["user"]           | String(DEFAULT_HTTP_USER);
-    // An empty user in config.json used to disable authentication entirely.
-    if (appConfig.auth.http_user.length() == 0) appConfig.auth.http_user = DEFAULT_HTTP_USER;
-    appConfig.auth.csrf_required = doc["auth"]["csrf_required"]  | true;
-    appConfig.auth.stream_auth   = doc["auth"]["stream_auth"]    | false;
+    // Top-level keys are only applied when present, like the sections above, so a
+    // partial document (POST /api/config/restore) cannot reset what it does not
+    // mention. At boot appConfig holds the struct defaults, which equal the old
+    // fallbacks here, so loading an older config.json behaves exactly as before.
+    if (doc["auth"].is<JsonObject>()) {
+        if (!fromRestore) {
+            appConfig.auth.http_user = doc["auth"]["user"] | String(DEFAULT_HTTP_USER);
+            // An empty user in config.json used to disable authentication entirely.
+            if (appConfig.auth.http_user.length() == 0) appConfig.auth.http_user = DEFAULT_HTTP_USER;
+        }
+        appConfig.auth.csrf_required = doc["auth"]["csrf_required"]  | true;
+        appConfig.auth.stream_auth   = doc["auth"]["stream_auth"]    | false;
+    }
 
     // Misc
-    appConfig.led_enabled = doc["led_enabled"] | true;
-    appConfig.lens_fov_deg = constrain((int)(doc["lens_fov_deg"] | 0), 0, 220);
-    appConfig.lens_ref_fov_deg = constrain((int)(doc["lens_ref_fov_deg"] | 0), 0, 220);
-    appConfig.idle_fps    = doc["idle_fps"]    | 1;
-    appConfig.active_fps  = doc["active_fps"]  | 15;
+    if (!doc["led_enabled"].isNull())      appConfig.led_enabled = doc["led_enabled"] | true;
+    if (!doc["lens_fov_deg"].isNull())     appConfig.lens_fov_deg = constrain((int)(doc["lens_fov_deg"] | 0), 0, 220);
+    if (!doc["lens_ref_fov_deg"].isNull()) appConfig.lens_ref_fov_deg = constrain((int)(doc["lens_ref_fov_deg"] | 0), 0, 220);
+    if (!doc["idle_fps"].isNull())         appConfig.idle_fps    = doc["idle_fps"]    | 1;
+    if (!doc["active_fps"].isNull())       appConfig.active_fps  = doc["active_fps"]  | 15;
+    // Absent in every config written before the key existed -> DEFAULT_TIMEZONE stays,
+    // the rule that used to be hardcoded. An invalid string is replaced by
+    // sanitizeConfig().
+    if (doc["timezone"].is<const char*>())  appConfig.tz = doc["timezone"].as<String>();
+
+}
+
+bool loadConfig() {
+    CfgLock lock;
+    // Always load secrets from NVS first — independent of LittleFS health.
+    // Previously secrets loaded only at the end of JSON parse; an unmountable
+    // filesystem (fresh flash, missing fs image) left WiFi creds empty forever.
+    loadSecretsFromNVS();
+
+    // Recovery: previous save was interrupted between tmp-write and rename.
+    if (!LittleFS.exists(CONFIG_FILE) && LittleFS.exists(CONFIG_FILE_TMP)) {
+        logCapture("[%s] Recovering config from .tmp\n", TAG);
+        LittleFS.rename(CONFIG_FILE_TMP, CONFIG_FILE);
+    } else if (LittleFS.exists(CONFIG_FILE_TMP)) {
+        LittleFS.remove(CONFIG_FILE_TMP);
+    }
+
+    if (!LittleFS.exists(CONFIG_FILE) && !LittleFS.exists(CONFIG_FILE_BAK)) {
+        logCapture("[%s] No config file, using defaults (secrets already loaded from NVS)\n", TAG);
+        sanitizeConfig();
+        return false;
+    }
+
+    JsonDocument doc;
+    if (!readConfigFile(CONFIG_FILE, doc)) {
+        doc.clear();
+        // Truncated/corrupt (e.g. full filesystem or power cut): fall back to last good copy.
+        if (!readConfigFile(CONFIG_FILE_BAK, doc)) {
+            logCapture("[%s] No usable config (main and .bak), using defaults\n", TAG);
+            return false;
+        }
+        logCapture("[%s] WARNING: config.json unusable, loaded config.json.bak\n", TAG);
+    }
+
+    int ver = doc["version"] | 0;
+    if (ver < CONFIG_VERSION) {
+        logCapture("[%s] Config migration from v%d to v%d\n", TAG, ver, CONFIG_VERSION);
+    }
+
+    applyConfigDoc(doc, false);
 
     // NVS secrets already loaded above — don't duplicate.
 
@@ -492,9 +554,9 @@ bool loadConfig() {
     return true;
 }
 
-bool saveConfig() {
+// What config.json holds. No secrets: see configToJson() in config.h.
+void configToJson(JsonDocument& doc) {
     CfgLock lock;
-    JsonDocument doc;
     doc["version"] = CONFIG_VERSION;
 
     // Camera
@@ -609,6 +671,28 @@ bool saveConfig() {
     doc["lens_ref_fov_deg"] = appConfig.lens_ref_fov_deg;
     doc["idle_fps"]    = appConfig.idle_fps;
     doc["active_fps"]  = appConfig.active_fps;
+    doc["timezone"]    = appConfig.tz;
+}
+
+bool configFromJson(JsonDocument& doc) {
+    // Must look like our config.json: an object with a numeric version and at least
+    // one known section, so an arbitrary JSON file (or a /api/status dump, whose
+    // keys are flat) is refused instead of silently applying nothing.
+    if (!doc.is<JsonObject>() || !doc["version"].is<int>()) return false;
+    if (!doc["camera"].is<JsonObject>() && !doc["motion"].is<JsonObject>() &&
+        !doc["telegram"].is<JsonObject>() && !doc["mqtt"].is<JsonObject>()) return false;
+    // One lock scope for apply + clamp (the mutex is recursive, sanitizeConfig takes
+    // it again), so no other task can read or save a half-applied, unclamped config.
+    CfgLock lock;
+    applyConfigDoc(doc, true);
+    sanitizeConfig();
+    return true;
+}
+
+bool saveConfig() {
+    CfgLock lock;
+    JsonDocument doc;
+    configToJson(doc);
 
     // Atomic save: write to .tmp, then rename over the original.
     // If power fails mid-write the original remains intact; loader will recover .tmp if rename failed.

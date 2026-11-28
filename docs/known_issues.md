@@ -15,7 +15,7 @@ Contents:
 6. [AVI recording is not wired up](#6-avi-recording-is-not-wired-up)
 7. [Stubbed endpoints for hardware this board does not have](#7-stubbed-endpoints-for-hardware-this-board-does-not-have)
 8. [The person detection model is not in this repository](#8-the-person-detection-model-is-not-in-this-repository)
-9. [Frames larger than 512 kB are dropped](#9-frames-larger-than-512-kb-are-dropped)
+9. [Frames larger than 768 kB are dropped](#9-frames-larger-than-768-kb-are-dropped)
 10. [Notification text is Czech only](#10-notification-text-is-czech-only)
 11. [Smaller deliberate constraints](#11-smaller-deliberate-constraints)
 12. [Toolchain: arduino-esp32 3.3.x, face detection unavailable](#12-toolchain-arduino-esp32-33x-face-detection-unavailable)
@@ -117,7 +117,7 @@ FOMO face model exists, face detection is simply unavailable there.
 `POST /api/settings` clamps `frame_size` to `FRAMESIZE_QVGA` … `FRAMESIZE_QXGA`, i.e.
 **5 … 17** (the API numbering is the 2.0.x `framesize_t`, see `include/config.h`).
 QXGA (2048×1536) is the largest size an OV3660 has; it was tested on core 3.3.9 at
-JPEG quality 12 and holds ~11 fps with no capture errors. The ring slots are 512 kB
+JPEG quality 12 and holds ~11 fps with no capture errors. The ring slots are 768 kB
 (`MAX_FRAME_SIZE`) so such a frame is not dropped as oversize.
 
 Sizes 18–21 (QHD, WQXGA, P_FHD, QSXGA) stay blocked: they belong to the 5 MP PY260
@@ -125,7 +125,9 @@ and were never tested on this driver, and a persisted bad value can boot-loop th
 device. The old 2.0.17 driver produced 0 fps above UXGA; that limit is gone.
 
 Caveats of the large sizes: the on-device motion decode of a QXGA frame takes about
-0.55 s (detection is normally done by A12 from the stream), and each ring slot,
+0.65 s while A12 streams (since 2.4.0 on core 1; on core 0 in 2.3.0 it was 1.4-1.7 s
+under the same load, see `/api/tasks`), so motion runs at ~1.2 Hz there (detection
+is normally done by A12 from the stream), and each ring slot,
 detection copy buffer and stream copy is bigger, so free PSRAM drops by ~2 MB.
 
 ## 3. Streams and the WebSocket have no authentication
@@ -341,16 +343,21 @@ is in this repository.
 
 ---
 
-## 9. Frames larger than 512 kB are dropped
+## 9. Frames larger than 768 kB are dropped
 
-`MAX_FRAME_SIZE` in `src/camera_manager.cpp` is 512 kB per ring-buffer slot
-(3 slots, PSRAM; raised from 256 kB in v2.3.0 to support QXGA and high-detail UXGA).
+`MAX_FRAME_SIZE` in `src/camera_manager.cpp` is 768 kB per ring-buffer slot
+(3 slots, PSRAM; 256 kB before v2.3.0, 512 kB in v2.3.0). 512 kB still let a QXGA
+camera at quality 12 drop about one frame a day on a bright, detailed midday scene;
+768 kB is above the driver's own QXGA JPEG buffer (width x height / 5, ~614 kB).
 The capture task publishes a frame only `if (fb->len <= MAX_FRAME_SIZE)`. An
 oversized frame is skipped and counted in `ringDroppedFrames` (`ring_dropped` in
 `/api/status` and `/health`, with `ring_oversize` for the oversized subset); the
-first and every 50th are logged and `/health` raises `frames being dropped` while
-the counter grows. The same counter also covers the case where every slot is
-held by a reader.
+first and every 50th are logged. The same `ring_dropped` counter also covers the
+case where every slot is held by a reader. `/health` raises `frames being dropped`
+only for that ring-full case (a drop within the last 65 minutes); oversize drops
+raise `oversize frames (raise jpeg quality number or lower resolution)` and only
+when more than 10 happen within 65 minutes, so a rare oversize frame no longer marks
+the device degraded.
 
 ### When it bites
 
@@ -366,7 +373,9 @@ consumer (both MJPEG streams, all three detectors, `/api/snapshot`, timelapse,
 Raise `jpeg_quality` (numerically higher = more compression = smaller frames). The
 default of 8 keeps UXGA frames comfortably under the limit, and QXGA at quality 12
 fits with ample headroom. If you need even larger frames, you can raise `MAX_FRAME_SIZE`
-further — the cost is 3 × the increase in PSRAM, of which there are 8 MB.
+(defined from `IMG_JPEG_COPY_MAX` in `include/image_utils.h`) further — the cost is
+3 × the increase in PSRAM for the ring plus the same increase once for each per-task
+JPEG copy buffer (motion, person, timelapse), of the 8 MB.
 
 ---
 

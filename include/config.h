@@ -16,6 +16,12 @@
 #define DEFAULT_AP_SSID    "CamS3-Setup"
 #define DEFAULT_AP_PASS    "cams3admin"
 
+// Default timezone, POSIX TZ format: Central European Time with EU daylight saving.
+// It used to be hardcoded in main.cpp; existing configs have no "timezone" key and
+// fall back to exactly this rule, so their behaviour does not change.
+#define DEFAULT_TIMEZONE   "CET-1CEST,M3.5.0,M10.5.0/3"
+#define NTP_SERVER         "pool.ntp.org"
+
 // Default HTTP auth
 #define DEFAULT_HTTP_USER  "admin"
 #define DEFAULT_HTTP_PASS  "admin"
@@ -226,6 +232,8 @@ struct AppConfig {
     int active_fps   = 15;    // FPS when client streaming
     int lens_fov_deg = 0;     // horizontal FOV of the fitted lens, owner-entered (0 = unknown)
     int lens_ref_fov_deg = 0; // FOV the pixel thresholds were tuned for; 0 = FOV scaling off
+    // Named tz, not timezone: <time.h> declares a global `timezone`.
+    String tz = DEFAULT_TIMEZONE;  // POSIX TZ string (local time for logs, active hours)
 };
 
 // Global config instance
@@ -240,6 +248,33 @@ void resetConfig();
 // of truth shared by the loader (config.json is untrusted after a corrupt write or
 // hand edit) and POST /api/settings, so the two can never disagree about limits.
 void sanitizeConfig();
+
+// True when tz looks like a POSIX TZ string we can hand to setenv("TZ"): 3..63
+// characters from the POSIX TZ alphabet. Not a full parser — newlib falls back to
+// UTC for a rule it cannot parse — but it keeps quotes, spaces and control
+// characters out of config.json, the status JSON and the environment.
+bool timezoneValid(const String& tz);
+
+// Apply appConfig.tz to the C library (setenv TZ + tzset). Safe to call at
+// any time; localtime() users pick the new rule up on their next call.
+void applyTimezone();
+
+// The persisted config as a JSON document (exactly what config.json holds). Never
+// contains secrets: passwords, tokens, chat id, MQTT and Wi-Fi credentials live
+// encrypted in NVS and are not part of it.
+void configToJson(JsonDocument& doc);
+
+// Apply a config.json-shaped document (GET /api/config/backup output) to appConfig
+// through the same parser loadConfig() uses, then sanitizeConfig(). Sections and
+// top-level keys absent from the document are left as they are; WITHIN a present
+// section a missing key is reset to its default (same as at boot). Never read from
+// it: secrets (they live in NVS) and the identity keys auth.user, wifi.hostname and
+// mqtt.topic_prefix (see applyConfigDoc). Does not save. Returns false if the
+// document is not a CamS3 config.
+bool configFromJson(JsonDocument& doc);
+
+// HTTP Basic Auth user name: 1..32 characters, no ':' and no control characters.
+bool httpUserValid(const String& u);
 
 // Persist secrets to NVS. Same as saveSecretsToNVS() (kept void for existing callers)
 // but reports failure so the API does not claim success for a write that did not land.

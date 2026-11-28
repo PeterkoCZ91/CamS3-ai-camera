@@ -39,4 +39,13 @@ const char* resetReasonName(uint32_t reason);
 // Add the counters (and coredump presence) to a status document.
 void systemStatsToJson(JsonDocument& doc);
 
+// Per-task CPU and stack report for GET /api/tasks: name, core affinity, priority,
+// stack high-water mark (bytes) and CPU % of one core since the previous call
+// (delta-based; the first call, or one after a long gap, reports cpu_pct = null),
+// plus idle % per core. Uses FreeRTOS run-time stats, which the precompiled
+// arduino-esp32 libs enable (CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS,
+// USE_TRACE_FACILITY, VTASKLIST_INCLUDE_COREID). Call from one task only (the
+// async web task): it keeps the previous snapshot in module state.
+void taskStatsToJson(JsonDocument& doc);
+
 #endif // SYSTEM_STATS_H

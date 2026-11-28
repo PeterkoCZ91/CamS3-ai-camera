@@ -1,0 +1,75 @@
+name: release
+
+# Builds the release binaries for a version tag and attaches them to the GitHub
+# release of that tag (created if it does not exist yet). See
+# docs/INSTALL_BINARIES.md for how the files are meant to be flashed.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish release binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # Toolchain/platform cache only, same key as build.yml. .pio is deliberately
+      # not restored: release images are built from a clean build directory.
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+          restore-keys: pio-${{ runner.os }}-
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      # Release binaries come from the `ci` env: everything except person
+      # detection, whose Edge Impulse model is not in the repository.
+      - name: Build firmware
+        run: pio run -e ci
+
+      - name: Build filesystem image
+        run: pio run -e ci -t buildfs
+
+      - name: Check tag against firmware version
+        run: |
+          ver=$(awk '/^\[env:ci\]/{s=1} s && /FIRMWARE_VERSION/{print; exit}' platformio.ini \
+                | sed -E "s/.*'\"([^\"]+)\"'.*/\1/")
+          echo "ci env FIRMWARE_VERSION: ${ver}"
+          if [ "${ver%-ci}" != "${TAG#v}" ]; then
+            echo "::warning::Tag ${TAG} does not match FIRMWARE_VERSION ${ver} of the ci env; the binaries will report ${ver}."
+          fi
+
+      - name: Collect build metadata
+        run: pio project metadata -e ci --json-output-path "${RUNNER_TEMP}/metadata.json"
+
+      - name: Assemble release images
+        run: python3 tools/release_images.py --metadata "${RUNNER_TEMP}/metadata.json" --env ci --out dist
+
+      - name: Publish to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
+          fi
+          gh release upload "$TAG" --clobber \
+            dist/cams3-factory.bin dist/firmware.bin dist/littlefs.bin dist/SHA256SUMS

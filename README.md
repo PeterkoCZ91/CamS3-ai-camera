@@ -1,7 +1,7 @@
 # CamS3 5MP Advanced Camera Firmware
 
 [![Build](https://github.com/PeterkoCZ91/CamS3-ai-camera/actions/workflows/build.yml/badge.svg?branch=master)](https://github.com/PeterkoCZ91/CamS3-ai-camera/actions/workflows/build.yml)
-[![Firmware version](https://img.shields.io/badge/firmware-v2.3.0-2ea44f)](CHANGELOG.md)
+[![Firmware version](https://img.shields.io/badge/firmware-v2.4.0-2ea44f)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/github/license/PeterkoCZ91/CamS3-ai-camera)](LICENSE)
 
 [![Hardware: M5Stack Unit CamS3 5MP](https://img.shields.io/badge/hardware-M5Stack%20Unit%20CamS3%205MP-orange)](https://docs.m5stack.com/en/unit/Unit-CAMS3%205MP)
@@ -38,6 +38,9 @@ listed honestly in [Known limitations](#known-limitations).
 >
 > NVS keeps its offset and size, so the **encrypted secrets (Wi-Fi, Telegram,
 > MQTT credentials) survive** the upgrade. Only the filesystem has to be rebuilt.
+> The new filesystem image resets the other settings (`config.json`) to defaults: on
+> firmware that has it, download `GET /api/config/backup` (Admin page) first and
+> restore it afterwards.
 
 ---
 
@@ -94,6 +97,10 @@ the filesystem — hence the warning at the top of this file.
 esp-dl's face models cost roughly **660 kB of flash** on their own.
 
 ## Quick start
+
+No toolchain? Each GitHub release from v2.4.0 on carries ready-made images
+(`cams3-factory.bin`, `firmware.bin`, `littlefs.bin`, built without person
+detection); see [`docs/INSTALL_BINARIES.md`](docs/INSTALL_BINARIES.md).
 
 ```bash
 git clone <this-repo> cams3-firmware
@@ -153,12 +160,13 @@ The full HTTP surface — every endpoint, parameter and JSON schema — is in
 ## Architecture
 
 One capture task feeds a PSRAM ring buffer; every other consumer reads from it.
-Capture owns core 1 together with the Arduino loop, everything else runs on core 0.
+Capture and motion share core 1 with the Arduino loop; everything else runs on core 0,
+which also carries Wi-Fi and lwIP (`/api/tasks` shows the per-core load).
 
 | Task | Core | Prio | Stack | Job |
 |---|---|---|---|---|
 | `capture` | 1 | 6 | 4 kB | `esp_camera_fb_get()` → ring buffer, FPS accounting, deferred sensor writes |
-| `motion` | 0 | 3 | 6 kB | JPEG decode, background model, ROI, triggers the cascade |
+| `motion` | 1 | 3 | 6 kB | JPEG decode, background model, ROI, triggers the cascade |
 | `persondet` | 0 | 2 | 8 kB | FOMO inference + tracker, waits on the cascade semaphore |
 | `facedet` | 0 | 2 | 8 kB | only when `INCLUDE_FACE_DETECT` is on (off by default) |
 | `timelapse` | 0 | 2 | 4 kB | interval capture to SD |
@@ -230,7 +238,7 @@ stream client is connected, `idle_fps` (default 1) otherwise.
 Motion is the cheap gate; FOMO only runs on frames motion already flagged.
 
 ```
-   frame ──▶ MOTION (5 fps)                    ──▶ PERSON (~3 fps, gated)
+   frame ──▶ MOTION (≤5 Hz, ~1 Hz at QXGA)     ──▶ PERSON (~3 fps, gated)
              │                                      │
              │ jpg2rgb565 @ 1/8 scale               │ jpg2rgb565 @ 1/8
              │ box-filter → 80×60 gray              │ → gray → bilinear → model size
@@ -247,15 +255,26 @@ Motion is the cheap gate; FOMO only runs on frames motion already flagged.
 
 ### Motion detection (`src/motion_detect.cpp`)
 
-Runs at 5 fps:
+Runs at up to 5 Hz: each pass is a JPEG decode, the analysis and a 200 ms pause, so
+the real rate **depends on the resolution**. At QXGA (2048×1536) the 1/8-scale decode
+alone takes ~0.65 s (on core 1 since v2.4.0; 1.1-1.7 s on the busy core 0 before), so
+motion is analysed at only ~1.2 Hz there; smaller sizes
+are proportionally faster. `decode_ms` in `/api/motion/debug` shows the real cost.
 
-1. **Decode** at 1/8 scale, then **box-filter** the decoder's real output
+1. **Copy** the newest JPEG out of its ring slot and release the slot at once, so a
+   slow decode (or a wait for the shared decode lock) never pins one of the three
+   ring slots. Then **decode** at 1/8 scale, then **box-filter** the decoder's real output
    (200×150 at UXGA) down to 80×60 grayscale — area-averaging every source pixel,
    because nearest-neighbour amplified sensor noise on dark scenes — and **4×4
    average** that into the **20×15 = 300-block grid**.
 2. **Background model**: per-block EMA, α = 0.5 for the first 15 training frames,
-   then 0.92 by day / 0.98 at night. Blocks that *are* moving still drift at
-   α = 0.998, so gradual light changes never become permanent positives.
+   then 0.92 by day / 0.98 at night (per frame). Blocks that *are* moving still
+   drift at α = 0.998 per 200 ms (a ~100 s time constant), rescaled to the real time
+   between frames so a slow loop at QXGA does not stretch it to ~12 minutes. A block
+   flagged as motion for more than **60 s without a break** is a ghost (an object
+   moved or left, a lit window) and is folded into the background in one step
+   (`ghost_absorbed` in `/api/motion/debug`); someone walking through never stays
+   in one block that long.
 3. **Adaptive threshold** = `threshold + agc_gain × agc_gain_factor`, ×0.70 while
    motion is already active (hysteresis), ×2.5 in night mode. A block counts only
    if the absolute difference clears the threshold **and** the relative
@@ -274,7 +293,9 @@ Runs at 5 fps:
    two unrelated single-frame noise bursts cannot pass as continuous motion.
 
 One event = one episode of motion bounded by quiet periods; a new event fires on
-the rising edge or after `cooldown_sec` during a long episode.
+the rising edge or after `cooldown_sec` during a long episode. Only the first event
+of an episode is written to the event log (`/api/events`); cooldown re-fires are
+counted, notified and logged to `/log`, but no longer flood the 100-entry event ring.
 
 **Night mode** (`avg_brightness < brightness_min`) does not mute detection — it
 raises the per-block threshold *and* the required area by 2.5×, because raising
@@ -291,8 +312,8 @@ only the threshold left noise-driven single-block clusters able to trigger.
 | `spatial_filter` / `temporal_filter` / `night_suppress` | on | |
 
 `/api/motion/debug` exposes the live internals: changed %, active and clustered
-blocks, adaptive threshold, AGC gain, brightness, night flag, decode and
-analysis milliseconds.
+blocks, adaptive threshold, AGC gain, brightness, night flag, decode, decode-lock
+wait and analysis milliseconds, absorbed ghost blocks.
 
 ### Person detection (`src/person_detection.cpp`)
 
@@ -595,9 +616,30 @@ Legacy plaintext values are detected and migrated on load. Secrets are read from
 *before* the JSON config is parsed, so an unmountable LittleFS no longer takes the
 credentials down with it; `POST /api/secrets/clear` wipes them.
 
+### Configuration backup
+
+`GET /api/config/backup` downloads the settings as `config.json`;
+`POST /api/config/restore` applies such a file again (Admin page: *Configuration
+backup*). The backup never contains passwords, tokens or Wi-Fi credentials — those
+live encrypted in NVS — and zones, ROI mask and lens profiles are separate files.
+A restore leaves the admin user name, the hostname and the MQTT topic prefix as they
+are (lockout and A12 pairing).
+**Take a backup before a filesystem (LittleFS) OTA**: the new image overwrites
+`config.json` with the defaults, while NVS secrets survive. Restore it afterwards.
+See [`docs/API.md`](docs/API.md) for the format and validation.
+
+### Time
+
+NTP (`pool.ntp.org`) is configured in every build (it used to start only with
+Telegram compiled in). The timezone is the `timezone` setting, a POSIX TZ rule;
+the default `CET-1CEST,M3.5.0,M10.5.0/3` is the rule that used to be hardcoded.
+Event-log entries carry the Unix time (`epoch`) once the clock is synced.
+
 ### OTA
 
-ElegantOTA at `/update`, behind the same Basic Auth credentials. After a
+ElegantOTA at `/update`, behind the same Basic Auth credentials. A filesystem image
+replaces `config.json` with defaults — download a configuration backup first (see
+above). After a
 successful flash the firmware logs the **SHA-256 of the newly written
 partition**, and `/api/status` reports the SHA-256 of the *running* partition, so
 an operator can verify that what is running matches their build output. That is a
@@ -666,7 +708,7 @@ automatically (`0` = off). See [`docs/API.md`](docs/API.md).
 | Item | State |
 |---|---|
 | Face detection | Off by default. `HumanFaceDetectMSR01` comes from esp-dl's deprecated `dl_lib` API — arduino-esp32 removed those headers in v3.1+, so it cannot be built on the arduino-esp32 3.3.x core this firmware now uses (the flag stops at an `#error`) — and it cost ~660 kB of flash. A `LoadStoreError` panic was also observed on this hardware with it enabled; see [`docs/known_issues.md`](docs/known_issues.md) for the signature and what is and is not verified. Code kept for a future port. Migration target: a FOMO face model. |
-| Capture resolution | The sensor is 5 MP; UXGA 1600×1200 (`frame_size 13`) is the default, and QXGA 2048×1536 (`frame_size 17`) is selectable since v2.3.0 (~11 fps, 512 kB ring slots). QSXGA remains blocked due to driver limitations. |
+| Capture resolution | The sensor is 5 MP; UXGA 1600×1200 (`frame_size 13`) is the default, and QXGA 2048×1536 (`frame_size 17`) is selectable since v2.3.0 (~11 fps; 768 kB ring slots since v2.4.0). QSXGA remains blocked due to driver limitations. |
 | Audio | The PDM microphone pins are in `board_config.h`, but there is no I²S code. `/audio-status` returns `available: false`. |
 | Sibling-API gaps | Compared with the DFR1154 firmware, `/sd-clear`, `/sd-log`, `/wifi-save`, RTSP and audio are not implemented. For A12 set `AUDIO_ENABLED=false` and `camera_profiles.apply_from_a12=false` (`ambient_light_lux` is frame brightness, not lux). |
 | AVI recording | `AviWriter` (RIFF/AVI 1.0 MJPEG muxer) is implemented and unit-clean, but nothing calls it. `POST /record` returns HTTP 501. `INCLUDE_AVI_WRITER` currently has no effect. |

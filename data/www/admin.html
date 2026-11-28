@@ -71,6 +71,23 @@
             </div>
         </details>
 
+        <!-- Configuration backup / restore. Placed before OTA on purpose: a
+             filesystem (LittleFS) update resets config.json to defaults. -->
+        <details>
+            <summary><span class="sec-color" style="background:var(--purple)"></span> <span data-i18n="admin.config">Configuration backup</span></summary>
+            <div class="sec-body">
+                <p style="font-size:.85em;color:var(--text-dim);margin-bottom:12px" data-i18n="admin.config.hint">
+                    Download the settings before a filesystem (LittleFS) update, which resets them to defaults, and restore them afterwards. Passwords and tokens are not included.
+                </p>
+                <div style="display:flex;flex-direction:column;gap:10px">
+                    <a href="/api/config/backup" class="btn btn-outline btn-block" download="config.json" data-i18n="admin.config.download">Download configuration</a>
+                    <button type="button" class="btn btn-outline btn-block" onclick="document.getElementById('config-file').click()" data-i18n="admin.config.restore">Restore from file</button>
+                    <input type="file" id="config-file" accept=".json,application/json" style="display:none"
+                           data-i18n-aria-label="admin.config.restore" aria-label="Restore from file">
+                </div>
+            </div>
+        </details>
+
         <!-- OTA Update -->
         <details>
             <summary><span class="sec-color" style="background:var(--green)"></span> <span data-i18n="admin.ota">OTA update</span></summary>
@@ -132,6 +149,9 @@
                     <div><strong>GET</strong> :82/stream - MJPEG stream (viewers)</div>
                     <div><strong>GET</strong> :81/detection-stream - MJPEG stream (analytics)</div>
                     <div><strong>POST</strong> /api/settings - Change settings</div>
+                    <div><strong>GET</strong> /api/config/backup - Configuration backup (config.json, no secrets)</div>
+                    <div><strong>POST</strong> /api/config/restore - Restore a configuration backup</div>
+                    <div><strong>GET</strong> /api/tasks - Per-task CPU and stack</div>
                     <div><strong>GET</strong> /api/wifi/scan - Scan networks</div>
                     <div><strong>POST</strong> /api/wifi - Join network</div>
                     <div><strong>POST</strong> /api/reboot - Reboot</div>
@@ -303,6 +323,38 @@
         });
     }
 
+    // Restore: validate it parses here (a clear message beats a 400), confirm, then
+    // POST through apiFetch so the CSRF token is attached like every other POST.
+    function restoreConfigFile(file) {
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+            let text = reader.result;
+            try { JSON.parse(text); } catch (e) {
+                showToast(T('admin.config.invalid'), 'error');
+                return;
+            }
+            showConfirm(T('admin.confirm.config.title'), T('admin.confirm.config.text'), function() {
+                apiFetch('/api/config/restore', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: text
+                })
+                .then(r => r.json().catch(() => ({})).then(d => ({ r, d })))
+                .then(({ r, d }) => {
+                    if (r.status === 401) return;   // apiFetch already toasted 401
+                    const ok = r.ok && d.success !== false;
+                    showToast(ok ? T('admin.config.restored') : (d.message || T('common.error')),
+                              ok ? 'success' : 'error');
+                    if (ok) loadInfo();
+                })
+                .catch(err => showToast(T('common.error') + ': ' + err.message, 'error'));
+            });
+        };
+        reader.onerror = () => showToast(T('common.error'), 'error');
+        reader.readAsText(file);
+    }
+
     function confirmClearSecrets(target) {
         showConfirm(T('admin.confirm.secrets.title'), T('admin.confirm.secrets.' + target + '.text'), function() {
             postAction('/api/secrets/clear?target=' + encodeURIComponent(target), T('admin.secrets.cleared'));
@@ -314,6 +366,11 @@
     document.addEventListener('DOMContentLoaded', () => {
         loadInfo();
         loadCrash();
+        const cfgInput = document.getElementById('config-file');
+        cfgInput.addEventListener('change', () => {
+            restoreConfigFile(cfgInput.files[0]);
+            cfgInput.value = '';   // picking the same file again must fire change again
+        });
         setInterval(() => { if (document.visibilityState === 'visible') loadInfo(); }, 5000);
 
         const ov = document.getElementById('confirm-overlay');

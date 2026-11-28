@@ -133,6 +133,7 @@ Legend: **Auth** = Basic Auth required. **CSRF** = `X-CSRF-Token` required
 | GET | `/api/motion/debug` | no | – | Motion detector internals |
 | GET | `/motion-debug` | no | – | Alias of `/api/motion/debug` |
 | GET | `/credentials` | **yes** | – | Which secrets are set |
+| GET | `/api/tasks` | **yes** | – | Per-task CPU %, core, priority, stack margin (below) |
 
 `GET /health` — designed for an uptime monitor; everything in it is cheap to compute:
 
@@ -144,6 +145,7 @@ Legend: **Auth** = Basic Auth required. **CSRF** = `X-CSRF-Token` required
   "wifi_connected": true, "wifi_rssi": -58,
   "capture_fps": 14.9, "capture_errors": 0, "ring_dropped": 0, "ring_oversize": 0,
   "device_name": "camS3", "frame_age_ms": 62, "stream_clients": 1, "detection_clients": 0,
+  "ambient_light_lux": 96.4, "max_alloc_heap": 57332, "min_free_heap": 61204, "chip_temp_c": 47.3,
   "reset_reason": "SOFTWARE", "last_restart_reason_name": "SOFTWARE",
   "total_restarts": 12, "power_health": "ok",
   "power_restarts_poweron": 3, "power_restarts_brownout": 0,
@@ -158,14 +160,18 @@ dropping one breaks a monitor that cannot report that it went blind.
 |---|---|
 | `heap_health`, `wifi_quality`, `lens_fov_deg`, `sensor` | Added for parity with the DFR1154 `/health`: heap and Wi-Fi quality labels, configured lens FOV, sensor name derived from the PID the driver read (`OV3660`, `OV5640`, `OV2640`, else `PY260`) |
 | `ok` / `overall_health` | `false` / `"degraded"` when `issues` is non-empty |
-| `issues` | Semicolon-separated list of concrete complaints: `wifi down`, `no frame captured since boot`, `stale frame (>10s)`, `capture stalled` (not raised in the first ~5 s after boot, nor while frames are fresh), `frames being dropped` (`ring_dropped` grew since the previous `/health` poll), `low heap`, `sd writes disabled`. Empty when healthy. |
+| `issues` | Semicolon-separated list of concrete complaints: `wifi down`, `no frame captured since boot`, `stale frame (>10s)`, `capture stalled` (not raised in the first ~5 s after boot, nor while frames are fresh), `frames being dropped` (a frame was dropped within the last 65 minutes because every ring slot was held by a reader; oversize drops alone do not count), `oversize frames (raise jpeg quality number or lower resolution)` (more than 10 frames larger than a ring slot within the last 65 minutes), `low heap` (free internal heap < 40 kB), `heap fragmented` (largest free internal block < 24 kB on two consecutive `/health` evaluations, even if total free heap looks fine — TLS and AsyncTCP need contiguous blocks; one low sample is usually a TLS handshake in progress), `sd writes disabled`. Empty when healthy. |
 | `uptime_sec`, `uptime_seconds` | The same value under both names |
 | `device_name` | Configured hostname; A12 derives its `esp32cam/<device>/…` MQTT topics from it |
 | `frame_age_ms` | Age of the last frame actually **published to the ring** (what streams and detectors can see), not of the last sensor grab |
-| `ring_dropped`, `ring_oversize` | Frames dropped (all slots held, or frame larger than a slot) and the oversized subset |
+| `ring_dropped`, `ring_oversize` | Frames dropped (all slots held, or frame larger than a 768 kB slot) and the oversized subset; `ring_dropped - ring_oversize` is the ring-full count |
 | `reset_reason`, `last_restart_reason_name` | The same value under both names — `POWERON`, `BROWNOUT`, `TASK_WDT`, `PANIC`, `SOFTWARE`, … |
 | `power_health` | `"suspect"` when the restart pattern points at the power supply rather than at software: a brownout has been recorded, this boot *was* a brownout, or the board came up from a bare power-on more than once. Combine with `uptime_seconds` to tell a current problem from a historical one. |
 | `power_restarts_poweron`, `power_restarts_brownout`, `wdt_restarts`, `panic_restarts` | Per-cause counters, persisted across reboots |
+| `ambient_light_lux` | *Added in v2.4.0.* Same value as `/api/status` `ambient_light_lux`: mean frame brightness 0-255 from the motion detector, **not lux** (`0` without motion detection). Lets A12 read light level from `/health` instead of polling `/status` separately |
+| `max_alloc_heap` | *Added.* Largest contiguous free internal-heap block, bytes (drives `heap fragmented`) |
+| `min_free_heap` | *Added.* Lowest free internal heap since boot, bytes |
+| `chip_temp_c` | *Added.* ESP32-S3 internal temperature sensor, ±several °C |
 
 The duplicated names exist because the A12 companion reads `uptime_seconds`,
 `last_restart_reason_name`, `overall_health`, `power_health` and `power_restarts_*`.
@@ -201,10 +207,54 @@ rather than omitted, so a consumer never has to test for key presence.
   "changed_pct": 0.7, "avg_brightness": 96.4, "sensor_gain": 6,
   "adaptive_threshold": 21.3, "active_blocks": 2, "clustered_blocks": 0,
   "consecutive_frames": 0, "night_mode": false, "training": false,
-  "decode_ms": 41, "analysis_ms": 3,
+  "decode_ms": 41, "decode_wait_ms": 0, "analysis_ms": 3, "ghost_absorbed": 0,
   "motion_detected": false, "event_count": 37
 }
 ```
+
+Example values are illustrative. The motion loop runs as fast as its JPEG decode
+allows plus a 200 ms pause, so its rate **depends on the resolution**: the design
+rate is 5 Hz, but a 1/8-scale decode of a QXGA (2048x1536) frame was measured at
+~0.65 s (`decode_ms` ~650, since v2.4.0 runs motion on core 1; 1.1-1.7 s before, on
+the busy core 0), so at QXGA motion is analysed at only ~1.2 Hz.
+Decode time grows roughly with the pixel count, so smaller sizes are proportionally
+faster; read `decode_ms` on your camera rather than assuming 5 Hz. `decode_ms` is the decoder alone (since
+v2.4.0; before, it also included waiting for the shared decode lock);
+`decode_wait_ms` is the time spent waiting for that lock while the person/face task
+decoded. A large `decode_wait_ms` means contention, a large `decode_ms` means the
+resolution is expensive. Both also appear in the serial/`/log` `Perf:` line as
+`decode=` and `decode_wait=`. `ghost_absorbed` counts blocks folded into the
+background after being flagged as motion for more than 60 s without a break (see
+the README, motion detection).
+
+`GET /api/tasks` — auth. FreeRTOS run-time statistics per task (the precompiled
+arduino-esp32 3.3.x libraries enable `CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS`,
+`USE_TRACE_FACILITY` and `VTASKLIST_INCLUDE_COREID`):
+
+```json
+{
+  "window_ms": 10012, "task_count": 22, "cpu_pct_basis": "one core",
+  "idle_pct": [61.2, 88.4],
+  "tasks": [
+    {"name": "motion", "core": 1, "priority": 2, "base_priority": 2, "state": "blocked",
+     "stack_free_min": 2316, "stack_in_psram": true, "cpu_pct": 31.5},
+    {"name": "async_tcp", "core": -1, "priority": 3, "base_priority": 3, "state": "running",
+     "stack_free_min": 5120, "stack_in_psram": false, "cpu_pct": 1.2}
+  ]
+}
+```
+
+`cpu_pct` is the share of **one core** the task used since the **previous** call to
+this endpoint (by anyone); `window_ms` is that interval. The first call after boot,
+or a call more than ~66 minutes after the previous one (the 32-bit microsecond
+counters wrap every ~71 minutes), has no baseline: `window_ms` is `0` and every
+`cpu_pct` is `null`. Call it twice a few seconds apart. A call within 1 s of the previous one returns the
+cached previous answer (rate limit: each fresh call suspends the scheduler briefly
+and re-baselines the deltas for every caller). `idle_pct` is the idle task's
+share per core (`[core0, core1]`), i.e. how much of that core is free. `core` is `-1`
+for unpinned tasks. `stack_free_min` is the stack high-water mark in **bytes** (the
+least free stack the task has ever had). Values in the example are illustrative.
+`503 {"error": ...}` when the snapshot buffer cannot be allocated.
 
 `GET /api/sensor[?reg=0xNNNN]` — **read-only** live view of the camera sensor, to see
 what auto exposure/gain actually do (`/api/status` only echoes the configuration).
@@ -241,6 +291,8 @@ text** (only the bot token is masked).
 | POST | `/api/settings` | **yes** | **yes** | JSON object, see below |
 | POST | `/settings` | **yes** | browser only | Same handler, legacy path |
 | GET | `/settings-page` | no | – | `302` redirect to `/settings.html` |
+| GET | `/api/config/backup` | **yes** | – | `config.json` download (no secrets), see below |
+| POST | `/api/config/restore` | **yes** | **yes** | A `config.json` / backup document |
 
 One handler (`handleApiSettings`) serves both POST paths. Every key is optional;
 only keys present in the body are touched. Unknown keys, and keys with the wrong type, are not applied and are listed in the `ignored` array of the response (`success` stays `true`).
@@ -268,6 +320,39 @@ as “reconnect your stream”. All other camera keys go through
 
 After a successful apply the handler pushes a fresh status document to all
 WebSocket clients.
+
+#### Configuration backup and restore
+
+`GET /api/config/backup` returns the persisted configuration in exactly the format
+of `/config.json` (with `Content-Disposition: attachment; filename="<hostname>-config.json"`),
+built from the running configuration, so it works even before the first save.
+**It contains no secrets**: the admin password, Telegram bot token and chat id,
+MQTT credentials and Wi-Fi credentials live encrypted in NVS and are never part of
+`config.json`. Zones (`/zones.json`), the ROI mask and lens profiles are separate
+files and are not included either. The admin user name, the MQTT server and the
+hostname are included.
+
+`POST /api/config/restore` takes that document back. It must be a JSON object with
+an integer `version` and at least one of the `camera`, `motion`, `telegram`, `mqtt`
+sections, otherwise `400 {"success":false,"message":"Not a CamS3 config backup"}`
+(a flat `/api/status` dump is refused on purpose). It is parsed by the same code that
+loads `config.json` at boot, clamped by the same `sanitizeConfig()` as
+`/api/settings`, then followed by the `/api/settings` side effects: sensor apply (or a
+camera reinit when `frame_size` changed: `"camera_restart": true`), OTA credentials,
+timezone, save, WebSocket push. Sections and top-level keys absent from the document
+are left as they are; **within a present section a missing key is reset to its
+default**, as at boot. Secrets are never read from it, and three identity keys are
+**not restored** even when present: `auth.user` (the password is not in the backup,
+so another user name would lock you out), `wifi.hostname` and `mqtt.topic_prefix`
+(A12 derives its `esp32cam/<device>/…` pairing from them). Change those through
+`/api/settings` if you need to. Responses:
+`{"success":true,"message":"Configuration restored","skipped":["auth.user","wifi.hostname","mqtt.topic_prefix"]}`,
+`400` (invalid JSON / not a backup), `413` (body over 16 kB), `500` (applied but not
+saved).
+
+Use it around a filesystem (LittleFS) OTA, which overwrites `config.json` with the
+defaults: download the backup first, flash, restore. The Admin page has buttons for
+both.
 
 #### Camera keys
 
@@ -406,13 +491,14 @@ anyone touched an unrelated slider. To actually erase them use
 
 | Key | Type | Range | Notes |
 | --- | --- | --- | --- |
-| `http_user` | string | 1 … 32 chars | Empty or over-long is ignored |
+| `http_user` | string | 1 … 32 chars, no `:` or control characters | Empty or invalid is ignored (listed in `ignored`) |
 | `http_pass` | string | 4 … 64 chars | **Empty = unchanged.** Anything shorter than 4 chars is ignored, not rejected. Written to encrypted NVS immediately |
 | `hostname` | string | 1 … 32 chars | Applied on next boot (mDNS/DHCP name) |
 | `led_enabled` | bool | – | Status LED |
 | `lens_fov_deg` | int | 0 … 220 | Horizontal FOV of the fitted lens, owner-entered (0 = unknown) |
 | `lens_ref_fov_deg` | int | 0 … 220 | FOV the pixel thresholds were tuned for; `0` = off. With `lens_fov_deg` also set, the tracker scales `tracker_match_dist` by `tan(ref/2)/tan(fov/2)`, clamped to 0.5 … 2 (both angles capped at 170). Only the match distance is scaled |
 | `auto_profile` | bool | – | Opt-in (default off). Switches to a NIGHT exposure overlay (ae_level +1, aec2 on, gainceiling +1) after the mean frame brightness stays below 15 for 60 s, and back above 25. `/api/status` `camera_profile` then reports the real DAY/NIGHT. Needs motion detection; untested on PY260 hardware |
+| `timezone` | string | 3 … 63 chars, POSIX TZ alphabet | POSIX TZ rule for local time (Telegram active hours, `local_time`). **Empty = unchanged.** Default `CET-1CEST,M3.5.0,M10.5.0/3` (the rule that used to be hardcoded); an invalid string is ignored. Applied immediately, no reboot. NTP (`pool.ntp.org`) runs in every build, not only with Telegram |
 | `idle_fps` | int | **not clamped** | Capture rate with no stream client |
 | `active_fps` | int | **not clamped** | Capture rate while streaming |
 
@@ -700,14 +786,24 @@ curl -u admin:<password> -X POST \
 = **100** entries, in-RAM ring mirrored to `/events.jsonl`, **newest first**:
 
 ```json
-[{"uptime_s": 4211, "type": "person", "detail": "score=0.81 CONFIDENT"}]
+[{"uptime_s": 4211, "epoch": 1764323456, "type": "person", "detail": "score=0.81 CONFIDENT"}]
 ```
 
 `type` is one of `boot`, `motion`, `person`, `face`, `armed`, `disarmed`,
 `recording_started`, `recording_stopped`, `telegram_failed`, `wifi_reconnect`,
 `low_memory`, `sd_failure`, `unknown`. `detail` is free text capped at
 `EVENT_DETAIL_LEN` = 48 bytes. `uptime_s` is seconds since **that** boot, so it
-resets across reboots — correlate with the `boot` entries.
+resets across reboots — correlate with the `boot` entries. `epoch` (added in
+v2.4.0) is the Unix time when the entry was logged, or `0` when NTP had not
+synced yet (the `boot` entry is usually `0`); entries written by older firmware also
+read back as `0`.
+
+A `motion` entry marks the **start** of a motion episode only. Re-fires of the same
+episode after each `motion_cooldown` ("Motion ongoing (cooldown re-fire)" in `/log`)
+still count in `motion_event_count`, still trigger person detection and
+notifications, but are not written to the event log: they used to be nearly all of
+its entries and pushed `boot`, watchdog and `low_memory` events out of the 100-entry
+ring within hours.
 
 `/log` returns the last `LOG_RING_LINES` = **100** lines of
 `LOG_LINE_MAX_LEN` = 256 characters each, as plain text. The ring lives in PSRAM
@@ -952,6 +1048,15 @@ serial console attached.
 | `flash_used` | int | Sketch size, bytes |
 | `flash_usage_pct` | float | Sketch size / **flash chip size** — not / app partition size, so it reads lower than PlatformIO's figure |
 | `chip_temp_c` | float | `temperatureRead()`, internal sensor, ±several °C |
+
+### 6.3a Time
+
+| Key | Type | Notes |
+| --- | --- | --- |
+| `timezone` | string | Configured POSIX TZ rule |
+| `time_synced` | bool | NTP has set the clock |
+| `epoch` | int | Unix time, `0` until synced |
+| `local_time` | string | `YYYY-MM-DD HH:MM:SS` in `timezone`, `""` until synced |
 
 ### 6.4 Network
 

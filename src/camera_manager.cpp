@@ -2,6 +2,7 @@
 #include "ws_log.h"
 #include "config.h"
 #include "board_config.h"
+#include "image_utils.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
@@ -77,6 +78,14 @@ static volatile uint32_t captureErrors = 0;
 static volatile uint32_t lastCaptureMs = 0;
 static volatile uint32_t lastPublishedMs = 0;      // last frame really copied into the ring
 static volatile uint32_t oversizeDroppedFrames = 0;
+// When the last drops happened, for /health. A time window rather than a delta
+// between polls: /health has many callers (browser, Home Assistant, scripts), and a
+// shared "since the previous poll" delta let any of them consume a drop before A12's
+// hourly poll saw it.
+static volatile uint32_t lastRingFullDropMs = 0;   // 0 = never
+#define OVERSIZE_BURST_N 11                         // "more than 10" in the window
+static uint32_t oversizeDropMs[OVERSIZE_BURST_N];   // capture task only writes
+static volatile uint8_t oversizeDropHead = 0;
 static volatile float captureFps = 0.0f;
 static uint32_t fpsCountStart = 0;
 static uint32_t fpsFrameCount = 0;
@@ -216,15 +225,22 @@ void cameraSensorViewRequestReg(uint16_t reg) {
 
 bool cameraSensorViewOneShotPending() { return sensorOneShotPending; }
 
-// Max JPEG buffer size per slot. 512 kB covers a QXGA (2048x1536) JPEG at quality
-// 10-12; 3 slots cost 1.5 MB of the 8 MB PSRAM.
-#define MAX_FRAME_SIZE (512 * 1024)
+// Max JPEG buffer size per slot. Shares IMG_JPEG_COPY_MAX so the per-task copy
+// buffers can always hold any frame the ring accepts.
+//
+// Why 768 kB and not 512 kB: a QXGA (2048x1536) frame at quality 12 averages ~224 kB,
+// but a bright, detailed midday scene still produced the odd frame above 512 kB
+// (~1 per day over millions of frames, always late morning to early afternoon), each
+// one dropped as oversize. The driver's own JPEG buffer at QXGA is w*h/5 = ~614 kB, so
+// 768 kB holds anything it can deliver at the largest offered size. Cost: 3 slots =
+// 2.25 MB of the 8 MB PSRAM (+768 kB over 512 kB slots).
+#define MAX_FRAME_SIZE IMG_JPEG_COPY_MAX
 
 // Allocate the ring buffer once per boot and keep it for the process lifetime.
 // The slots are plain PSRAM buffers with no camera-driver dependency, so a camera
 // reinit does not need to (and must not) free them: readers hand out raw pointers
 // into these slots, and freeing underneath a streaming client was a use-after-free.
-// Keeping them also avoids re-fragmenting PSRAM with 3x256 kB churn on every reinit.
+// Keeping them also avoids re-fragmenting PSRAM with 3 x MAX_FRAME_SIZE churn on every reinit.
 // Created at the top of cameraInit(), before anything can fail, so a failed camera
 // init cannot leave NULL mutexes for the first stream client to take.
 static bool ensureMutexes() {
@@ -493,6 +509,8 @@ static void captureTask(void* param) {
             // trace made it look like the camera had simply gone quiet.
             ringDroppedFrames++;
             oversizeDroppedFrames++;
+            oversizeDropMs[oversizeDropHead] = millis() | 1;   // |1: 0 means "empty"
+            oversizeDropHead = (oversizeDropHead + 1) % OVERSIZE_BURST_N;
             if ((ringDroppedFrames % 50) == 1) {
                 logCapture("[%s] Frame %u B exceeds slot size %u B, dropped (total %lu)\n",
                            TAG, (unsigned)fb->len, (unsigned)MAX_FRAME_SIZE,
@@ -523,6 +541,7 @@ static void captureTask(void* param) {
                 // All slots held by readers. Dropping the frame is correct, but it
                 // used to happen silently — a stalled consumer looked like low FPS.
                 ringDroppedFrames++;
+                lastRingFullDropMs = millis() | 1;   // |1: 0 means "never"
                 if ((ringDroppedFrames % 50) == 1) {
                     logCapture("[%s] Ring buffer full, frame dropped (total %lu)\n",
                                TAG, (unsigned long)ringDroppedFrames);
@@ -658,6 +677,19 @@ void ringBufferRelease(int handle) {
 }
 
 uint32_t getRingDroppedFrames() { return ringDroppedFrames; }
+
+bool ringFullDropWithin(uint32_t windowMs) {
+    uint32_t t = lastRingFullDropMs;
+    return t != 0 && (millis() - t) < windowMs;
+}
+
+bool oversizeBurstWithin(uint32_t windowMs) {
+    // The slot at head is the oldest of the last OVERSIZE_BURST_N drops; if even that
+    // one is inside the window, all of them are. A racy read can only see a slot
+    // one drop newer or older, which does not matter for a once-an-hour alert.
+    uint32_t t = oversizeDropMs[oversizeDropHead];
+    return t != 0 && (millis() - t) < windowMs;
+}
 
 void cameraRequestReinit() { reinitRequested = true; }
 bool cameraReinitRequested() { return reinitRequested; }

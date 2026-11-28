@@ -5,7 +5,34 @@ All notable changes to this firmware. Versions follow semantic versioning, where
 
 ## [Unreleased]
 
+## [2.4.0] — 2026-11-28
+
+### Upgrading
+- The web UI changed (Settings: *Time*, Admin: *Configuration backup*), so flash both
+  `firmware.bin` and the LittleFS image. The LittleFS upload resets `config.json`:
+  snapshot `/api/status` first (2.3.0 has no backup button), flash the firmware, use
+  `GET /api/config/backup`, flash LittleFS, then `POST /api/config/restore`. Restore
+  skips `auth.user`, `wifi.hostname` and `mqtt.topic_prefix`; set a custom
+  `mqtt_topic_prefix` again via `/api/settings`. Secrets in NVS survive.
+- Release binaries (`cams3-factory.bin`, `firmware.bin`, `littlefs.bin`) are now
+  attached to GitHub releases by CI; see `docs/INSTALL_BINARIES.md`.
+
+### Changed
+- **`/health` no longer reports `degraded` for a rare oversize frame.** `frames being dropped` now fires only when a frame was dropped because every ring slot was held by a reader, within the last 65 minutes (a time window instead of a delta since the previous poll, which any other `/health` caller could consume before A12's hourly poll). Frames larger than a ring slot raise a separate issue, `oversize frames (raise jpeg quality number or lower resolution)`, and only when more than 10 arrive within 65 minutes. A QXGA camera used to drop ~1 oversize frame a day on bright midday scenes, and A12 sent a warning for each. `ring_dropped` and `ring_oversize` are unchanged.
+- **Ring slots grew from 512 kB to 768 kB** (3 x 768 kB = 2.25 MB PSRAM; the per-task JPEG copy buffers grew with them), above the driver's ~614 kB JPEG buffer at QXGA, so those oversize frames are kept instead of dropped.
+- **Motion detection runs on core 1** instead of core 0. `/api/tasks` showed core 0 ~98 % busy (Wi-Fi, lwIP, `cam_task`, stream server) and core 1 ~77 % idle; at QXGA the 1/8 decode dropped from 1.4-1.7 s to ~0.65 s (motion ~0.6 Hz -> ~1.2 Hz) and core 0 got ~27 % headroom back. The capture task on core 1 keeps the higher priority.
+- **Motion releases its ring slot before decoding.** The frame is copied into the motion task's own 768 kB PSRAM buffer (now always allocated, once at init; if that allocation fails motion falls back to decoding from the slot as before) and the slot is released at once; the decode runs from the copy. At QXGA the decode took 1.1-1.7 s and could first wait for the shared decode lock, all that time holding one of the three ring slots. `decode_ms` now measures the decoder only; the lock wait is reported separately as `decode_wait_ms` (`/api/motion/debug`, and `decode_wait=` in the `Perf:` log line).
+- **Motion-block background learning is time-based.** The α = 0.998 learning rate for blocks currently flagged as motion was applied per frame, so its ~100 s time constant (at the 5 Hz design rate) stretched to ~12 minutes when the loop ran at ~0.7 Hz at QXGA, and a moved object kept re-firing "Motion ongoing (cooldown re-fire)" for that long (1324 motion events in 2.5 days on one camera, mostly re-fires at 5-8 % clustered change). It is now rescaled to the real time between frames; identical at 5 Hz. The day/night α for quiet blocks stays per frame (user-tuned values).
+- **Ghost absorption:** a block flagged as motion for more than 60 s without a break (`MOTION_GHOST_ABSORB_MS`) is folded into the background in one step. A person walking through never stays in one block that long; a loiterer still produces the first event and a minute of re-fires. Counted in `ghost_absorbed` (`/api/motion/debug`) and logged.
+- **Cooldown re-fires are no longer written to the event log.** Only the first event of a motion episode is; re-fires still count, cascade to person detection and notify. They used to flush `boot`, watchdog and `low_memory` entries out of the 100-entry ring within hours.
+- **NTP runs in every build**, not only with Telegram compiled in, and the timezone is configurable (see `timezone` below). Existing configs keep the CET rule that used to be hardcoded.
+
 ### Added
+- **`GET /api/tasks`** (auth): per-task CPU % (of one core, since the previous call), core affinity, priority, state, stack high-water mark and whether the stack is in PSRAM, plus idle % per core. Calls within 1 s get the cached previous answer. Uses the FreeRTOS run-time stats the arduino-esp32 3.3.x libraries already enable.
+- **`/health` fields** (added, none renamed): `ambient_light_lux` (same frame-brightness value as `/api/status`, so A12 can stop polling `/status` every 10 s), `max_alloc_heap`, `min_free_heap`, `chip_temp_c`; new issue `heap fragmented` when the largest free internal block is below 24 kB on two consecutive `/health` evaluations (a single dip is usually a TLS handshake).
+- **Event log `epoch`**: every `/api/events` entry carries the Unix time it was logged (0 before NTP sync or for entries from older firmware); `uptime_s` stays.
+- **`timezone`** setting (POSIX TZ string, default `CET-1CEST,M3.5.0,M10.5.0/3`): `POST /api/settings`, the Settings page (new *Time* section, shows the camera's current time) and `/api/status` (`timezone`, `time_synced`, `epoch`, `local_time`). Applied without a reboot.
+- **Configuration backup/restore**: `GET /api/config/backup` downloads `config.json` (never secrets: those are in encrypted NVS), `POST /api/config/restore` (auth + CSRF) validates and applies it through the boot-time config parser and the `/api/settings` side effects. Restore never changes `auth.user` (the password is not in the backup, so that could lock you out), `wifi.hostname` or `mqtt.topic_prefix` (A12 pairing); the response lists them in `skipped`. Buttons on the Admin page. Use it around a filesystem OTA, which resets `config.json`.
 - **`ae_metering`** (0-3, default 0): weights the OV3660 auto-exposure zones (ISP registers 0x5688-0x568F) so a subject standing in the centre, upper-centre or lower-centre of the frame sets the exposure instead of a bright background. 0 keeps the plain frame average. Settable through `POST /api/settings`; the written registers can be read back at `GET /api/sensor`. Only the OV3660 is touched. Whether it lifts a backlit face is not yet measured on a daylight scene (see `docs/known_issues.md` section 15).
 
 ## [2.3.0] — 2026-11-20

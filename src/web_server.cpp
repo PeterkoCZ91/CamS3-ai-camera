@@ -434,6 +434,23 @@ static String buildStatusJson() {
     doc["stream_auth"] = appConfig.auth.stream_auth;
     doc["active_fps"] = appConfig.active_fps;
     doc["idle_fps"] = appConfig.idle_fps;
+    doc["timezone"] = appConfig.tz;
+    {
+        // Wall-clock state for the UI and scripts: 0 / "" until NTP has synced.
+        time_t now = time(nullptr);
+        bool synced = now > (time_t)1704067200;
+        doc["time_synced"] = synced;
+        doc["epoch"] = synced ? (uint32_t)now : 0;
+        if (synced) {
+            struct tm lt;
+            char buf[24];
+            localtime_r(&now, &lt);
+            strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &lt);
+            doc["local_time"] = buf;
+        } else {
+            doc["local_time"] = "";
+        }
+    }
 
     // Compatibility aliases for the DFR1154 v3.12.x embedded GUI and A12 tools.
     doc["uptime_seconds"] = millis() / 1000;
@@ -523,6 +540,33 @@ static String buildStatusJson() {
     String result;
     serializeJson(doc, result);
     return result;
+}
+
+// API: GET /api/tasks - per-task CPU %, core, priority and stack high-water mark.
+// Auth like the other diagnostics: task names and stack margins are a map for anyone
+// probing for a crash. uxTaskGetSystemState() walks every task list with the
+// scheduler suspended; the walk is short for ~20 tasks but not measured here, and the
+// JSON build costs more than that. Buffers live on the heap, not the async_tcp stack.
+//
+// Rate-limited: a call within 1 s of the previous one gets the cached answer. A tight
+// poll loop would otherwise suspend the scheduler over and over, and every call
+// re-baselines the CPU deltas, so a fast poller would also shrink everyone else's
+// measurement window to almost nothing.
+static void handleApiTasks(AsyncWebServerRequest* request) {
+    if (!requireAuth(request)) return;
+    static String   cachedOut;
+    static int      cachedCode = 200;
+    static uint32_t cachedAtMs = 0;
+    uint32_t now = millis();
+    if (cachedOut.length() == 0 || now - cachedAtMs >= 1000) {
+        JsonDocument doc;
+        taskStatsToJson(doc);
+        cachedOut = "";
+        serializeJson(doc, cachedOut);
+        cachedCode = doc["error"].is<const char*>() ? 503 : 200;
+        cachedAtMs = now;
+    }
+    request->send(cachedCode, "application/json", cachedOut);
 }
 
 // API: GET /api/status
@@ -815,6 +859,21 @@ static void handleApiSettings(AsyncWebServerRequest* request, uint8_t* data, siz
         else appliedKeys.remove("hostname");   // rejected -> shows up in `ignored`
     }
 
+    // Timezone (POSIX TZ string). Empty = unchanged, like the other text fields the
+    // settings page always posts.
+    bool tzChanged = false;
+    if (ok("timezone", doc["timezone"].is<const char*>())) {
+        String tz = doc["timezone"].as<String>();
+        tz.trim();
+        if (tz.length() == 0) {
+            // keep current
+        } else if (timezoneValid(tz)) {
+            if (tz != appConfig.tz) { appConfig.tz = tz; tzChanged = true; needSave = true; }
+        } else {
+            appliedKeys.remove("timezone");   // rejected -> shows up in `ignored`
+        }
+    }
+
     // Telegram
     if (ok("telegram_enabled", doc["telegram_enabled"].is<bool>()))           { appConfig.telegram.enabled           = doc["telegram_enabled"];           needSave = true; }
     if (ok("telegram_notify_on_motion", doc["telegram_notify_on_motion"].is<bool>()))  { appConfig.telegram.notify_on_motion  = doc["telegram_notify_on_motion"];  needSave = true; }
@@ -853,12 +912,12 @@ static void handleApiSettings(AsyncWebServerRequest* request, uint8_t* data, siz
     // Auth (HTTP user/password). Password change persists to NVS immediately.
     if (ok("http_user", doc["http_user"].is<const char*>())) {
         String u = doc["http_user"].as<String>();
-        if (u.length() > 0 && u.length() <= 32) {
+        if (u.length() > 0 && httpUserValid(u)) {
             appConfig.auth.http_user = u;
             needSave = true;
             authChanged = true;
         } else if (u.length() > 0) {
-            appliedKeys.remove("http_user");   // too long: reported in `ignored`, not silently "applied"
+            appliedKeys.remove("http_user");   // too long, ':' or control char: reported in `ignored`
         }
     }
     if (ok("http_pass", doc["http_pass"].is<const char*>())) {
@@ -888,6 +947,7 @@ static void handleApiSettings(AsyncWebServerRequest* request, uint8_t* data, siz
     // telegram cooldown/hours/poll interval and the fps values assigned above.
     sanitizeConfig();
     if (authChanged) applyOtaAuth();
+    if (tzChanged) applyTimezone();
 
     if (appConfig.lens_fov_deg != prevLensFov || appConfig.camera.lenc != prevLenc ||
         appConfig.camera.sharpness != prevSharp) {
@@ -935,6 +995,87 @@ static void handleApiSettings(AsyncWebServerRequest* request, uint8_t* data, siz
     request->send(200, "application/json", respOut);
 
     // Notify WebSocket clients
+    ws.textAll(buildStatusJson());
+}
+
+// API: GET /api/config/backup - the persisted configuration as a config.json download.
+// Built from appConfig with the same writer saveConfig() uses, so it matches the file
+// even when the file does not exist yet (defaults). It never contains secrets: the
+// admin password, Telegram token/chat id, MQTT and Wi-Fi credentials are stored
+// encrypted in NVS and are not part of config.json. Zones, ROI mask and lens profiles
+// have their own files and are not included either.
+// Why it exists: a LittleFS (web UI) OTA overwrites config.json with defaults, and
+// re-entering every setting by hand afterwards was the error-prone part.
+static void handleApiConfigBackup(AsyncWebServerRequest* request) {
+    if (!requireAuth(request)) return;
+    JsonDocument doc;
+    configToJson(doc);
+    String out;
+    serializeJsonPretty(doc, out);
+    AsyncWebServerResponse* resp = request->beginResponse(200, "application/json", out);
+    String fname = "attachment; filename=\"" + appConfig.wifi.hostname + "-config.json\"";
+    resp->addHeader("Content-Disposition", fname);
+    request->send(resp);
+}
+
+// API: POST /api/config/restore - apply a config.json (backup) and save it.
+// Parsed by the same code that loads config.json at boot, clamped by the same
+// sanitizeConfig() /api/settings uses, then the /api/settings side effects follow
+// (camera apply or reinit, OTA credentials, timezone, save, WebSocket push).
+// Auth + CSRF like every other POST. Secrets are not touched, and neither are
+// auth.user, wifi.hostname and mqtt.topic_prefix (lockout / A12 pairing, see
+// applyConfigDoc); the response lists them in `skipped` so nobody expects otherwise.
+static void handleApiConfigRestore(AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
+    if (!bodyPreamble(request, index)) return;
+    if (accumulateJsonBody(request, data, len, index, total) != 1) return;
+
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, (const uint8_t*)request->_tempObject, total);
+    if (err) {
+        request->send(400, "application/json", "{\"success\":false,\"message\":\"Invalid JSON\"}");
+        return;
+    }
+
+    const int  prevFrameSize = appConfig.camera.frame_size;
+    const int  prevLensFov   = appConfig.lens_fov_deg;
+    const bool prevLenc      = appConfig.camera.lenc;
+    const int  prevSharp     = appConfig.camera.sharpness;
+
+    if (!configFromJson(doc)) {
+        request->send(400, "application/json",
+                      "{\"success\":false,\"message\":\"Not a CamS3 config backup\"}");
+        return;
+    }
+
+    applyOtaAuth();
+    applyTimezone();
+    if (appConfig.lens_fov_deg != prevLensFov || appConfig.camera.lenc != prevLenc ||
+        appConfig.camera.sharpness != prevSharp) {
+        lensProfileClearActive();
+    }
+    // Sensor writes go through the capture task, exactly as in /api/settings.
+    bool frameSizeChanged = (appConfig.camera.frame_size != prevFrameSize);
+    if (frameSizeChanged) cameraRequestReinit();
+    else cameraRequestSettingsApply();
+
+    if (!saveConfig()) {
+        request->send(500, "application/json",
+                      "{\"success\":false,\"message\":\"Configuration applied but could not be saved\"}");
+        ws.textAll(buildStatusJson());
+        return;
+    }
+    JsonDocument resp;
+    resp["success"] = true;
+    resp["message"] = frameSizeChanged ? "Configuration restored, camera restarting"
+                                       : "Configuration restored";
+    if (frameSizeChanged) resp["camera_restart"] = true;
+    JsonArray skipped = resp["skipped"].to<JsonArray>();
+    skipped.add("auth.user");
+    skipped.add("wifi.hostname");
+    skipped.add("mqtt.topic_prefix");
+    String respOut;
+    serializeJson(resp, respOut);
+    request->send(200, "application/json", respOut);
     ws.textAll(buildStatusJson());
 }
 
@@ -1335,7 +1476,9 @@ static void handleApiMotionDebug(AsyncWebServerRequest* request) {
     doc["night_mode"]          = info.night_mode;
     doc["training"]            = info.training;
     doc["decode_ms"]           = info.decode_ms;
+    doc["decode_wait_ms"]      = info.decode_wait_ms;
     doc["analysis_ms"]         = info.analysis_ms;
+    doc["ghost_absorbed"]      = info.ghost_absorbed;
     doc["motion_detected"]     = isMotionDetected();
     doc["event_count"]         = getMotionEventCount();
     String result;
@@ -1623,12 +1766,18 @@ static void handleCompatJson(AsyncWebServerRequest* request) {
 static void handleHealth(AsyncWebServerRequest* request) {
     JsonDocument doc;
 
-    // "Dropping frames" = the counter grew since the previous /health poll, so a
-    // long-ago burst does not mark the device degraded forever.
-    static uint32_t healthLastDropped = 0;
-    static uint32_t healthPrevSeen = 0;
-    healthLastDropped = healthPrevSeen;
-    healthPrevSeen = getRingDroppedFrames();
+    // "Dropping frames" = a drop within the last 65 minutes, so a long-ago burst does
+    // not mark the device degraded forever, and A12's hourly poll still sees every
+    // drop. It used to be "the counter grew since the previous /health poll", but
+    // that delta was shared by every caller: a browser or Home Assistant poll in
+    // between consumed it and A12 missed the drop.
+    //
+    // Only ring-full drops count. An oversize frame (a single JPEG larger than a ring
+    // slot) is a property of the scene and the resolution/quality setting, not a
+    // starving consumer: a QXGA camera dropped ~1 such frame a day on bright midday
+    // scenes and A12 raised a "degraded" alert for each one. Oversize drops get their
+    // own issue, and only when they are frequent enough to thin out the stream.
+    const uint32_t kDropWindowMs = 65UL * 60UL * 1000UL;
 
     uint32_t uptimeSec = millis() / 1000;
     uint32_t freeHeap  = ESP.getFreeHeap();
@@ -1648,8 +1797,25 @@ static void handleHealth(AsyncWebServerRequest* request) {
     // getCaptureFps() is 0 until the first FPS window completes, so skip the check
     // for the first seconds after boot/reinit (a fresh frame proves capture is alive).
     if (getCaptureFps() < 0.1f && millis() > 5000 && frameAge > 3000) addIssue("capture stalled");
-    if (getRingDroppedFrames() > healthLastDropped) addIssue("frames being dropped");
+    if (ringFullDropWithin(kDropWindowMs)) addIssue("frames being dropped");
+    // >10 within the window is well above the observed ~1/day and means the
+    // quality/resolution setting is wrong for this scene.
+    if (oversizeBurstWithin(kDropWindowMs)) addIssue("oversize frames (raise jpeg quality number or lower resolution)");
     if (freeHeap < 40 * 1024)            addIssue("low heap");
+    // Free heap alone hides fragmentation: a camera at QXGA showed ~95 kB free while
+    // the largest block was 41-57 kB. TLS (Telegram, MQTT over TLS) and AsyncTCP need
+    // contiguous blocks well above 16 kB, so below 24 kB the next handshake or large
+    // response can fail even though "free heap" still looks healthy.
+    //
+    // Raised only when two consecutive /health evaluations both see it: a TLS
+    // handshake (Telegram, MQTT) briefly holds tens of kB and makes a single sample
+    // dip, which would flap the device to "degraded" and back. Static is fine:
+    // handlers all run on the one async_tcp task.
+    uint32_t maxAlloc = ESP.getMaxAllocHeap();
+    static bool prevFragmented = false;
+    const bool fragmentedNow = maxAlloc < 24 * 1024;
+    if (fragmentedNow && prevFragmented) addIssue("heap fragmented");
+    prevFragmented = fragmentedNow;
     #ifdef INCLUDE_SD_CARD
     if (sdStoreDisabled())               addIssue("sd writes disabled");
     #endif
@@ -1681,6 +1847,20 @@ static void handleHealth(AsyncWebServerRequest* request) {
     }
     doc["device_name"] = appConfig.wifi.hostname;   // A12 derives esp32cam/<device>/... from it
     doc["frame_age_ms"] = frameAge;
+    // Added fields (never rename: A12 keys off their presence). ambient_light_lux is
+    // the same frame-brightness value /api/status reports (0-255, not lux); with it
+    // here A12 can drop its separate 10 s /status poll and read everything from
+    // /health, which is far cheaper to build than the full status document.
+    {
+        float ambient = 0.0f;
+        #ifdef INCLUDE_MOTION_DETECT
+        ambient = getMotionDebugInfo().avg_brightness;
+        #endif
+        doc["ambient_light_lux"] = ambient;
+    }
+    doc["max_alloc_heap"] = maxAlloc;
+    doc["min_free_heap"] = ESP.getMinFreeHeap();
+    doc["chip_temp_c"] = temperatureRead();
     doc["stream_clients"] = getStreamClientCount();
     doc["detection_clients"] = getDetectionStreamClientCount();
 
@@ -1933,6 +2113,7 @@ static void setupApiRoutes() {
     // same-origin; A12 and scripts are not browsers and do not need CORS.
     server.on("/api/status", HTTP_GET, handleApiStatus);
     server.on("/api/sensor", HTTP_GET, handleApiSensor);
+    server.on("/api/tasks", HTTP_GET, handleApiTasks);
     server.on("/api/focus", HTTP_GET, handleApiFocus);
     server.on("/focus", HTTP_GET, handleApiFocus);
     server.on("/api/snapshot", HTTP_GET, handleApiSnapshot);
@@ -1959,6 +2140,12 @@ static void setupApiRoutes() {
         emptyBodyReply,
         NULL,
         handleApiSettings
+    );
+    server.on("/api/config/backup", HTTP_GET, handleApiConfigBackup);
+    server.on("/api/config/restore", HTTP_POST,
+        emptyBodyReply,
+        NULL,
+        handleApiConfigRestore
     );
 
     // WiFi connect (POST with JSON body)

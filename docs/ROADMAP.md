@@ -21,8 +21,8 @@ internal RAM. Measured on a camera, free internal heap fell from ~103 kB (2.1.0)
 
 ## Phase 1: things the new core may already fix (cheap to check)
 
-5. **(done in 2.3.0) Re-test resolutions above UXGA (§2).** QXGA works: ~11 fps, no errors, clamp widened to 17 and ring slots 512 kB.
-6. **(done in 2.3.0) Frame size vs ring slot (§9).** Sized `MAX_FRAME_SIZE` to 512 kB (PSRAM: 3 slots x 512 kB = 1.5 MB of 8 MB).
+5. **(done in 2.3.0) Re-test resolutions above UXGA (§2).** QXGA works: ~11 fps, no errors, clamp widened to 17 and ring slots 512 kB (768 kB since, see step 6).
+6. **(done in 2.3.0) Frame size vs ring slot (§9).** Sized `MAX_FRAME_SIZE` to 512 kB (PSRAM: 3 slots x 512 kB = 1.5 MB of 8 MB). Raised to 768 kB after QXGA still dropped ~1 oversize frame a day on bright scenes (2.4.0).
 
 ## Phase 2: features that are half built
 
@@ -40,7 +40,7 @@ internal RAM. Measured on a camera, free internal heap fell from ~103 kB (2.1.0)
 
 ## Phase 4: image quality
 
-11. **(in progress) Backlit faces (§15).** First step shipped in Unreleased:
+11. **(in progress) Backlit faces (§15).** First step shipped in 2.4.0:
     `ae_metering` (Settings > Exposure) weights the OV3660 auto-exposure zones
     (ISP registers 0x5688-0x568F) toward the centre, upper centre or lower centre of
     the frame; the register writes are verified by read-back at `/api/sensor`.
@@ -53,6 +53,17 @@ internal RAM. Measured on a camera, free internal heap fell from ~103 kB (2.1.0)
     be able to send a subject box so the weights follow the person (needs a small API,
     only worth building if the fixed zones prove too coarse). A front light stays the
     real answer.
+
+## Done in 2.4.0 (from a field review of a QXGA camera, 2026-11-28)
+
+- `/health` no longer degrades on a rare oversize frame (§9); ring slots 768 kB.
+- Motion on core 1 and slot released before decode: QXGA decode 1.4-1.7 s -> ~0.65 s.
+- Time-based motion-block learning and ghost absorption; re-fires kept out of the
+  event log; event entries carry epoch time.
+- `GET /api/tasks` (per-task CPU, per-core idle); `/health` gains light level, heap
+  and chip-temperature fields.
+- NTP independent of Telegram, configurable timezone; config backup/restore.
+- Release binaries attached by CI (`docs/INSTALL_BINARIES.md`).
 
 ## Backlog from the 2026-11 code review (small, unscheduled)
 

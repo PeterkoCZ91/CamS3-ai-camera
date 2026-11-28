@@ -95,9 +95,15 @@ uint32_t getCaptureErrors();
 uint32_t getLastPublishedMs();
 // Frames discarded for exceeding the ring slot size (also counted in ring dropped).
 uint32_t getOversizeDroppedFrames();
-// Frames the capture task had to throw away because every ring slot was held by a
-// reader — a sign that some consumer (stream client, detector) is falling behind.
+// All frames the capture task threw away: oversize ones plus those dropped because
+// every ring slot was held by a reader (`ring_dropped` in /health and /api/status).
 uint32_t getRingDroppedFrames();
+// True when a frame was dropped because every ring slot was held by a reader within
+// the last windowMs — a sign that some consumer (stream client, detector) is falling
+// behind. This, not getRingDroppedFrames(), is what /health degrades on.
+bool ringFullDropWithin(uint32_t windowMs);
+// True when more than 10 frames were dropped as oversize within the last windowMs.
+bool oversizeBurstWithin(uint32_t windowMs);
 
 // Stream client tracking
 void streamClientConnected();

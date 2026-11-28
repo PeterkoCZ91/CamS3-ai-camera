@@ -438,6 +438,20 @@
                 </div>
             </details>
 
+            <!-- Time -->
+            <details>
+                <summary><span class="sec-color" style="background:#0ea5e9"></span> <span data-i18n="settings.time">Time</span></summary>
+                <div class="sec-body">
+                    <div class="fg">
+                        <label for="timezone" data-i18n="settings.time.tz">Timezone (POSIX TZ string)</label>
+                        <input type="text" id="timezone" autocomplete="off" spellcheck="false"
+                               maxlength="63" placeholder="CET-1CEST,M3.5.0,M10.5.0/3">
+                        <small data-i18n="settings.time.tz.hint">Used for Telegram active hours and event timestamps. Examples: CET-1CEST,M3.5.0,M10.5.0/3 (Central Europe), GMT0BST,M3.5.0/1,M10.5.0 (UK), UTC0.</small>
+                        <small id="time_now" style="color:var(--text-muted)"></small>
+                    </div>
+                </div>
+            </details>
+
             <!-- Security / admin credentials -->
             <details>
                 <summary><span class="sec-color" style="background:#c0392b"></span> <span data-i18n="settings.security">Security</span></summary>
@@ -597,6 +611,10 @@
         setVal('mqtt_topic_prefix', d.mqtt_topic_prefix || 'cams3');
         setVal('mqtt_user', d.mqtt_user || '');
         setChk('mqtt_tls_enabled', d.mqtt_tls_enabled);
+        setVal('timezone', d.timezone || '');
+        const tn = document.getElementById('time_now');
+        if (tn) tn.textContent = d.time_synced ? T('settings.time.now') + ' ' + d.local_time
+                                               : T('settings.time.unsynced');
         const mps = document.getElementById('mqtt_pass_status');
         if (mps) mps.textContent = d.mqtt_pass_set ? T('settings.stored') : '';
         const tgs = document.getElementById('telegram_token_status');
@@ -687,7 +705,8 @@
         // credentials whenever an unrelated slider was touched.
         [['http_user','http_user'], ['http_pass','http_pass'],
          ['telegram_bot_token','telegram_bot_token'], ['telegram_chat_id','telegram_chat_id'],
-         ['mqtt_server','mqtt_server'], ['mqtt_user','mqtt_user'], ['mqtt_pass','mqtt_pass']
+         ['mqtt_server','mqtt_server'], ['mqtt_user','mqtt_user'], ['mqtt_pass','mqtt_pass'],
+         ['timezone','timezone']
         ].forEach(([id, key]) => {
             const el = document.getElementById(id);
             if (el && el.value) data[key] = el.value;

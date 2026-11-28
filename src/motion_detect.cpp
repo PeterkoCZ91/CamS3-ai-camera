@@ -47,6 +47,9 @@ static uint8_t*  blockGrid    = NULL;  // Block averages 20x15 = 300 bytes
 static float*    bgModel      = NULL;  // EMA background model 20x15 floats
 static uint8_t*  diffMask     = NULL;  // Current diff mask 20x15
 static uint8_t*  prevDiffMask = NULL;  // Previous diff mask for temporal filter
+// millis() since which each block has been continuously flagged (0 = not flagged).
+// Drives ghost absorption (MOTION_GHOST_ABSORB_MS). PSRAM like the other grids.
+static uint32_t* flaggedSince = NULL;
 
 // State
 static volatile bool motionDetected = false;
@@ -60,6 +63,18 @@ static int prevAvgBrightness = -1;
 static uint32_t lastAnalysedTs = 0;
 static unsigned long lastEventTime = 0;
 static MotionDebugInfo debugInfo = {};
+// millis() of the previous analysed frame, for the time-based motion-block EMA.
+static uint32_t lastAnalysisMs = 0;
+static uint32_t ghostAbsorbedTotal = 0;
+// True once the current motion episode (motionDetected run) has fired an event.
+static bool episodeFired = false;
+
+// Every path that rebuilds the background (reset, brightness jump, lighting reject,
+// training) also restarts the ghost timers, or a block flagged before the rebuild
+// would be absorbed early after it.
+static void clearGhostTimers() {
+    if (flaggedSince) memset(flaggedSince, 0, MOTION_GRID_SIZE * sizeof(uint32_t));
+}
 static portMUX_TYPE debugMux = portMUX_INITIALIZER_UNLOCKED;
 
 // Cascade semaphore — signals person detection task
@@ -109,17 +124,26 @@ bool motionDetectSetRoiMask(const char* mask, int len) {
 
 int motionDetectRoiActiveBlocks() { return roiActiveBlocks; }
 
-#if defined(INCLUDE_SD_CARD) || defined(INCLUDE_TELEGRAM)
-// PSRAM scratch for a JPEG copied out of its ring slot, allocated once and held.
-// Telegram enqueue and SD writes are slow (SD can block for hundreds of ms, and
-// telegramSendPhoto may persist synchronously when its queue is full), so the slot
-// is released before either runs. Only the motion task touches this buffer.
+// PSRAM scratch for a JPEG copied out of its ring slot, allocated once in
+// motionDetectInit() and held. Two uses, both so a ring slot is never held across
+// slow work:
+//  - every analysed frame is copied here and its slot released BEFORE the decode.
+//    At QXGA a 1/8 decode takes ~0.65 s (1.1-1.7 s on core 0) and, worse, may first wait for the decode
+//    lock while the person/face task decodes; holding the slot all that time pinned
+//    one of the 3 ring slots and pushed the capture task towards ring-full drops.
+//  - Telegram enqueue and SD writes (SD can block for hundreds of ms, and
+//    telegramSendPhoto may persist synchronously when its queue is full).
+// Reusing it for both is safe: the decode has finished before an event copies the
+// latest frame for SD/Telegram. Only the motion task touches this buffer.
+// NULL when the 768 kB allocation failed: motion then decodes straight from the slot
+// as it used to (and SD/Telegram send no photo) rather than stopping altogether.
 static uint8_t* jpegCopy = NULL;
+
+#if defined(INCLUDE_SD_CARD) || defined(INCLUDE_TELEGRAM)
 
 // Copies the latest frame into jpegCopy and releases its slot. Returns the length,
 // or 0 when there is no frame, no buffer, or the frame exceeds the buffer.
 static size_t copyLatestJpeg() {
-    if (!jpegCopy) jpegCopy = (uint8_t*)ps_malloc(IMG_JPEG_COPY_MAX);
     if (!jpegCopy) return 0;
     const uint8_t* b = NULL;
     size_t l = 0;
@@ -280,10 +304,21 @@ bool motionDetectInit() {
     bgModel      = (float*)ps_malloc(MOTION_GRID_SIZE * sizeof(float));
     diffMask     = (uint8_t*)ps_calloc(MOTION_GRID_SIZE, 1);
     prevDiffMask = (uint8_t*)ps_calloc(MOTION_GRID_SIZE, 1);
+    flaggedSince = (uint32_t*)ps_calloc(MOTION_GRID_SIZE, sizeof(uint32_t));
 
-    if (!decodeBuffer || !grayFrame || !blockGrid || !bgModel || !diffMask || !prevDiffMask) {
+    if (!decodeBuffer || !grayFrame || !blockGrid || !bgModel || !diffMask || !prevDiffMask ||
+        !flaggedSince) {
         logCapture("[%s] Failed to allocate PSRAM buffers!\n", TAG);
         return false;
+    }
+
+    // Optional: without it motion still works, holding the ring slot during decode.
+    // Allocated here, once, so a failure is logged once instead of retried per frame.
+    jpegCopy = (uint8_t*)ps_malloc(IMG_JPEG_COPY_MAX);
+    if (!jpegCopy) {
+        logCapture("[%s] No PSRAM for the %u kB JPEG copy buffer: decoding from the ring slot "
+                   "(slot held during decode), no SD/Telegram motion photos\n",
+                   TAG, (unsigned)(IMG_JPEG_COPY_MAX / 1024));
     }
 
     // Initialize background model
@@ -323,6 +358,8 @@ void motionDetectTask(void* param) {
 
         if (!appConfig.motion.enabled) {
             motionDetected = false;
+            episodeFired = false;
+            clearGhostTimers();   // a block flagged before the pause is not a 60 s ghost
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
@@ -335,6 +372,7 @@ void motionDetectTask(void* param) {
             trainingCount = 0;
             consecutiveMotionFrames = 0;
             prevAvgBrightness = -1;
+            clearGhostTimers();
             bgResetRequested = false;
             logCapture("[%s] Background model reset\n", TAG);
         }
@@ -370,24 +408,52 @@ void motionDetectTask(void* param) {
             continue;
         }
 
+        // Copy the JPEG out and give the slot back before anything slow (see
+        // jpegCopy). decW/decH above were derived from the dimensions the ring
+        // reported for THIS frame, so they stay valid for the copy. The ring never
+        // holds a frame larger than IMG_JPEG_COPY_MAX (it is the slot size); the
+        // length check is only a guard. Without a copy buffer (or on that guard)
+        // decode from the slot and release it afterwards, the pre-copy behaviour.
+        const uint8_t* src = buf;
+        bool slotHeld = true;
+        if (jpegCopy && len > 0 && len <= IMG_JPEG_COPY_MAX) {
+            memcpy(jpegCopy, buf, len);
+            ringBufferRelease(rh);
+            slotHeld = false;
+            src = jpegCopy;
+            buf = NULL;   // the slot may be overwritten from here on
+        }
+
         lastAnalysedTs = frameTs;
         uint32_t t0 = millis();
 
         // Step 1: JPEG decode to RGB565 with 1/8 scaling.
         // tjpgd is not reentrant — serialize with other detection tasks.
+        // Lock wait and decode are timed separately: a long decode_ms used to mix
+        // "the decoder is slow at this resolution" with "another task held the lock",
+        // and the two need opposite fixes.
         bool decoded = false;
+        uint32_t decodeWaitTime = 0;
+        uint32_t decodeTime = 0;
         if (cameraDecodeLock()) {
-            decoded = jpg2rgb565(buf, len, decodeBuffer, JPG_SCALE_8X);
+            uint32_t tLocked = millis();
+            decodeWaitTime = tLocked - t0;
+            decoded = jpg2rgb565(src, len, decodeBuffer, JPG_SCALE_8X);
+            decodeTime = millis() - tLocked;
             cameraDecodeUnlock();
+        } else {
+            decodeWaitTime = millis() - t0;
         }
-        ringBufferRelease(rh);
+        if (slotHeld) ringBufferRelease(rh);
 
         if (!decoded) {
+            portENTER_CRITICAL(&debugMux);
+            debugInfo.decode_wait_ms = decodeWaitTime;
+            portEXIT_CRITICAL(&debugMux);
             vTaskDelay(pdMS_TO_TICKS(200));
             continue;
         }
 
-        uint32_t decodeTime = millis() - t0;
         uint32_t t1 = millis();
 
         // Step 2: RGB565 (decW x decH) -> Grayscale (MOTION_DECODE_W x MOTION_DECODE_H)
@@ -419,7 +485,9 @@ void motionDetectTask(void* param) {
             }
             trainingCount++;
             prevAvgBrightness = (int)avgBrightness;
+            clearGhostTimers();
             motionDetected = false;
+            episodeFired = false;
             vTaskDelay(pdMS_TO_TICKS(200));
 
             // Update debug info
@@ -427,6 +495,7 @@ void motionDetectTask(void* param) {
             debugInfo.avg_brightness = avgBrightness;
             debugInfo.training = true;
             debugInfo.decode_ms = decodeTime;
+            debugInfo.decode_wait_ms = decodeWaitTime;
             portEXIT_CRITICAL(&debugMux);
             continue;
         }
@@ -455,7 +524,9 @@ void motionDetectTask(void* param) {
                 bgModel[i] = (float)blockGrid[i];
             }
             motionDetected = false;
+            episodeFired = false;
             consecutiveMotionFrames = 0;
+            clearGhostTimers();
             int oldBrightness = prevAvgBrightness;
             prevAvgBrightness = (int)avgBrightness;
 
@@ -471,6 +542,7 @@ void motionDetectTask(void* param) {
             debugInfo.night_mode = isNight;
             debugInfo.training = false;
             debugInfo.decode_ms = decodeTime;
+            debugInfo.decode_wait_ms = decodeWaitTime;
             debugInfo.analysis_ms = analysisTime;
             portEXIT_CRITICAL(&debugMux);
 
@@ -495,22 +567,53 @@ void motionDetectTask(void* param) {
         roiActiveLocal = roiActiveBlocks;
         portEXIT_CRITICAL(&roiMux);
 
+        // Motion-block learning rate for the time that really passed since the
+        // previous analysed frame (see MOTION_EMA_ALPHA_MOTION). The day/night alphas
+        // for quiet blocks stay per frame: they are user-tuned values, and a slower
+        // loop only makes quiet blocks adapt more slowly, never fire more often.
+        uint32_t nowMs = millis();
+        uint32_t frameDt = lastAnalysisMs ? (nowMs - lastAnalysisMs) : MOTION_EMA_DESIGN_PERIOD_MS;
+        lastAnalysisMs = nowMs;
+        if (frameDt > MOTION_EMA_MAX_DT_MS) frameDt = MOTION_EMA_MAX_DT_MS;
+        if (frameDt < 1) frameDt = 1;
+        const float alphaMotion = powf(MOTION_EMA_ALPHA_MOTION,
+                                       (float)frameDt / (float)MOTION_EMA_DESIGN_PERIOD_MS);
+
         int activeBlocks = 0;
+        int ghostsNow = 0;
         for (int i = 0; i < MOTION_GRID_SIZE; i++) {
             float diff = fabsf((float)blockGrid[i] - bgModel[i]);
             float relDiff = diff / (bgModel[i] + 1.0f);
             if (diff > adaptiveThreshold && relDiff > MOTION_REL_THRESHOLD) {
+                // Ghost absorption (MOTION_GHOST_ABSORB_MS): flagged without a break
+                // for too long -> take the current block as the new background and do
+                // not count it this frame. |1 keeps 0 free as "not flagged".
+                if (flaggedSince[i] == 0) {
+                    flaggedSince[i] = nowMs | 1;
+                } else if (nowMs - flaggedSince[i] > MOTION_GHOST_ABSORB_MS) {
+                    bgModel[i] = (float)blockGrid[i];
+                    flaggedSince[i] = 0;
+                    ghostsNow++;
+                    continue;
+                }
                 // Masked-out blocks still track the background (so re-enabling the
                 // ROI later does not fire a false positive) but never count as motion.
                 if (roiLocal[i]) {
                     diffMask[i] = 1;
                     activeBlocks++;
                 }
-                bgModel[i] = bgModel[i] * MOTION_EMA_ALPHA_MOTION +
-                             (float)blockGrid[i] * (1.0f - MOTION_EMA_ALPHA_MOTION);
+                bgModel[i] = bgModel[i] * alphaMotion +
+                             (float)blockGrid[i] * (1.0f - alphaMotion);
             } else {
+                flaggedSince[i] = 0;
                 bgModel[i] = bgModel[i] * alpha + (float)blockGrid[i] * (1.0f - alpha);
             }
+        }
+        if (ghostsNow > 0) {
+            ghostAbsorbedTotal += ghostsNow;
+            logCapture("[%s] %d block(s) flagged >%lus absorbed into background (total %lu)\n",
+                       TAG, ghostsNow, (unsigned long)(MOTION_GHOST_ABSORB_MS / 1000),
+                       (unsigned long)ghostAbsorbedTotal);
         }
 
         // Step 9: Calculate changed percentage, over the ROI area rather than the
@@ -526,7 +629,9 @@ void motionDetectTask(void* param) {
                 bgModel[i] = bgModel[i] * 0.7f + (float)blockGrid[i] * 0.3f;
             }
             motionDetected = false;
+            episodeFired = false;
             consecutiveMotionFrames = 0;
+            clearGhostTimers();
 
             uint32_t analysisTime = millis() - t1;
             portENTER_CRITICAL(&debugMux);
@@ -540,6 +645,7 @@ void motionDetectTask(void* param) {
             debugInfo.night_mode = isNight;
             debugInfo.training = false;
             debugInfo.decode_ms = decodeTime;
+            debugInfo.decode_wait_ms = decodeWaitTime;
             debugInfo.analysis_ms = analysisTime;
             portEXIT_CRITICAL(&debugMux);
 
@@ -600,7 +706,11 @@ void motionDetectTask(void* param) {
             // cooldown from it (the old cooldownExpired) could never fire during
             // continuous motion. lastEventTime only moves when an event fires.
             bool cooldownOver = (motionEventCount == 0) || (now - lastEventTime >= cooldownMs);
-            bool risingEdge = !motionDetected;   // used for log text only
+            // "First fire of this episode", not "!motionDetected": a rising edge that
+            // falls inside the cooldown does not fire, and the fire a few seconds later
+            // (motionDetected already true) is still the episode's first event. It
+            // gates the event-log entry and picks the log text.
+            bool risingEdge = !episodeFired;
             bool fire = cooldownOver;
 
             motionDetected = true;
@@ -609,6 +719,7 @@ void motionDetectTask(void* param) {
             if (fire) {
                 lastEventTime = now;
                 motionEventCount++;
+                episodeFired = true;
 
                 // Zone hit detection — fills comma-separated zone names if any match
                 #ifdef INCLUDE_ZONES
@@ -617,7 +728,13 @@ void motionDetectTask(void* param) {
                 #endif
 
                 #ifdef INCLUDE_EVENT_LOG
-                {
+                // Only the start of an episode goes to the persisted event log. The
+                // cooldown re-fires of one long episode (a ghost, a tree in wind) used
+                // to be ~all of the 1300+ motion entries in 2.5 days, and since the log
+                // is a 100-entry ring they pushed boot, watchdog and low-memory events
+                // out of it within hours. Re-fires still count (motion_event_count),
+                // cascade to person detection and notify; they are just not "events".
+                if (risingEdge) {
                     char evDetail[EVENT_DETAIL_LEN];
                     #ifdef INCLUDE_ZONES
                     if (zoneHits[0])
@@ -678,6 +795,7 @@ void motionDetectTask(void* param) {
             // Clear motion flag after timeout
             if (motionDetected && (millis() - lastMotionTime > 5000)) {
                 motionDetected = false;
+                episodeFired = false;   // the next confirmed motion is a new episode
             }
         }
 
@@ -695,10 +813,14 @@ void motionDetectTask(void* param) {
         debugInfo.night_mode = isNight;
         debugInfo.training = false;
         debugInfo.decode_ms = decodeTime;
+        debugInfo.decode_wait_ms = decodeWaitTime;
         debugInfo.analysis_ms = analysisTime;
+        debugInfo.ghost_absorbed = ghostAbsorbedTotal;
         portEXIT_CRITICAL(&debugMux);
 
-        // Sample every 200ms (5 fps motion check)
+        // 200 ms pause between passes: 5 Hz when decode is fast, but each pass also
+        // costs a full decode, so at QXGA (~0.65 s decode on core 1) the loop runs at
+        // only ~1.2 Hz. Anything time-dependent must use real time, not frame counts.
         vTaskDelay(pdMS_TO_TICKS(200));
     }
 }

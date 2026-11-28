@@ -9,6 +9,7 @@
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <time.h>
 
 #define EVENTS_FILE "/events.jsonl"
 
@@ -69,14 +70,22 @@ const char* eventTypeName(EventType type) {
 static void writeLine(File& f, const EventEntry& e) {
     String d;
     appendEscaped(d, e.detail);
-    f.printf("{\"u\":%lu,\"t\":\"%s\",\"d\":\"%s\"}\n",
-             (unsigned long)e.uptime_s, eventTypeName(e.type), d.c_str());
+    // "e" (epoch) is optional on read: files written by older builds lack it.
+    f.printf("{\"u\":%lu,\"e\":%lu,\"t\":\"%s\",\"d\":\"%s\"}\n",
+             (unsigned long)e.uptime_s, (unsigned long)e.epoch, eventTypeName(e.type), d.c_str());
+}
+
+// Unix time if NTP has synced, else 0. Before the first sync time() counts from
+// 1970 at boot, so anything earlier than 2024 means "not synced yet".
+static uint32_t eventEpochNow() {
+    time_t now = time(nullptr);
+    return (now > (time_t)1704067200) ? (uint32_t)now : 0;
 }
 
 // Rewrite the file from the in-RAM ring, which by definition already holds exactly
 // the newest EVENT_LOG_SIZE entries. No read-back, no tail parsing.
 //
-// The snapshot (EVENT_LOG_SIZE * sizeof(EventEntry) = 5.6 kB) must NOT live on the
+// The snapshot (EVENT_LOG_SIZE * sizeof(EventEntry) = 6 kB) must NOT live on the
 // stack: rotation runs from whichever task logged the event (motion: 6 kB stack) and
 // at boot from setup() inside loopTask (8 kB, already deep). On the stack it tripped
 // the canary, the panic hit before the file was rewritten, so every following boot
@@ -133,6 +142,7 @@ static void loadFromFile() {
         if (deserializeJson(doc, line) != DeserializationError::Ok) continue;
         EventEntry e;
         e.uptime_s = doc["u"] | 0UL;
+        e.epoch    = doc["e"] | 0UL;
         e.type = EVT_UNKNOWN;
         const char* tname = doc["t"] | "";
         for (int i = EVT_BOOT; i <= EVT_UNKNOWN; i++) {
@@ -188,6 +198,7 @@ static void eventFlushJob() {
 void logEvent(EventType type, const char* detail) {
     EventEntry e;
     e.uptime_s = millis() / 1000;
+    e.epoch = eventEpochNow();
     e.type = type;
     strlcpy(e.detail, detail ? detail : "", EVENT_DETAIL_LEN);
 
@@ -204,7 +215,7 @@ void logEvent(EventType type, const char* detail) {
 
 String getEventsJSON() {
     // Copy the ring inside the critical section; reading it outside raced with
-    // logEvent() overwriting entries (torn detail strings). Heap, not stack (5.6 kB).
+    // logEvent() overwriting entries (torn detail strings). Heap, not stack (6 kB).
     EventEntry* snap = (EventEntry*)malloc(sizeof(EventEntry) * EVENT_LOG_SIZE);
     if (!snap) return "[]";
     int count, head;
@@ -215,12 +226,13 @@ String getEventsJSON() {
     portEXIT_CRITICAL(&ring_mux);
 
     String out = "[";
-    out.reserve(count * 60 + 4);
+    out.reserve(count * 75 + 4);
     for (int i = 0; i < count; i++) {
         int idx = (head - 1 - i + EVENT_LOG_SIZE) % EVENT_LOG_SIZE;
         const EventEntry& e = snap[idx];
         if (i > 0) out += ',';
         out += "{\"uptime_s\":"; out += e.uptime_s;
+        out += ",\"epoch\":";     out += e.epoch;     // 0 = time was not synced
         out += ",\"type\":\"";   out += eventTypeName(e.type);
         out += "\",\"detail\":\""; appendEscaped(out, e.detail);
         out += "\"}";

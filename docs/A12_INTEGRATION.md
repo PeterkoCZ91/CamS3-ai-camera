@@ -92,12 +92,22 @@ capture_errors  not increasing over time
 ```
 
 When something is wrong, `issues` names it — `wifi down`, `stale frame (>10s)`,
-`capture stalled`, `frames being dropped`, `low heap`, `sd writes disabled` — so an alert can say what broke
-instead of just that something did.
+`capture stalled`, `frames being dropped` (ring full, last 65 min), `oversize frames (…)`
+(more than 10 in the last 65 min), `low heap`, `heap fragmented` (largest free internal
+block < 24 kB on two consecutive polls), `sd writes disabled` — so an alert can say what broke instead of just
+that something did.
 
 `/health` also carries `device_name` (the hostname — derive the
 `esp32cam/<device>/…` MQTT topics from it), `ring_dropped` / `ring_oversize`, and a
 `frame_age_ms` measured from the last frame actually published to the ring.
+
+Since v2.4.0 `/health` also carries `ambient_light_lux` (the same
+frame-brightness value, 0-255, that `/status` reports — still not lux),
+`max_alloc_heap`, `min_free_heap` and `chip_temp_c`. Today A12 polls **`/status`
+every 10 s** only to read `ambient_light_lux` and uptime; `/status` is the full
+~175-key status document and is far more expensive to build than `/health`. A12 is
+expected to switch that poll to `/health` once it sees `ambient_light_lux` there
+(feature-detect the key, so older firmware keeps working through `/status`).
 
 A12 restarts the camera with `POST /reboot` (alias of `POST /api/reboot`, no CSRF
 token needed for non-browser clients; HTTP Basic Auth still applies when configured).

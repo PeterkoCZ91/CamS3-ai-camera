@@ -24,6 +24,10 @@ enum EventType {
 
 struct EventEntry {
     uint32_t  uptime_s;
+    // Wall-clock Unix time when the event was logged, 0 while NTP has not synced.
+    // uptime_s alone restarts at every boot, so entries from before a reboot (loaded
+    // back from events.jsonl) could not be placed in time.
+    uint32_t  epoch;
     EventType type;
     char      detail[EVENT_DETAIL_LEN];
 };
