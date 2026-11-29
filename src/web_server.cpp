@@ -379,6 +379,12 @@ static String buildStatusJson() {
     PersonDetectResult pdRes = getPersonDetectResult();
     doc["person_count"]       = pdRes.person_count;
     doc["person_inference_ms"] = pdRes.inference_ms;
+    doc["person_decode_ms"]     = pdRes.decode_ms;
+    doc["person_preprocess_ms"] = pdRes.preprocess_ms;
+    doc["person_dsp_ms"]        = pdRes.dsp_ms;
+    doc["person_infer_ms"]      = pdRes.infer_ms;
+    doc["person_decoder"]       = pdRes.dc_decoder ? "dc" : "jpg2rgb565";
+    doc["person_decode_fallbacks"] = pdRes.decode_fallbacks;
     doc["person_track_count"]  = pdRes.track_count;
     doc["person_top_score"]    = pdRes.top_score;
     doc["person_decision"]     = personDecisionToString(pdRes.decision);
@@ -1479,6 +1485,8 @@ static void handleApiMotionDebug(AsyncWebServerRequest* request) {
     doc["decode_wait_ms"]      = info.decode_wait_ms;
     doc["analysis_ms"]         = info.analysis_ms;
     doc["ghost_absorbed"]      = info.ghost_absorbed;
+    doc["decoder"]             = info.dc_decoder ? "dc" : "jpg2rgb565";
+    doc["decode_fallbacks"]    = info.decode_fallbacks;
     doc["motion_detected"]     = isMotionDetected();
     doc["event_count"]         = getMotionEventCount();
     String result;

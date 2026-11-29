@@ -7,6 +7,8 @@
 #include "camera_manager.h"
 #include "cz_text.h"
 #include "image_utils.h"
+#include "jpeg_dc_luma.h"
+#include "person_preprocess.h"
 #include "tracker.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -59,6 +61,41 @@ extern "C" void ei_free(void* ptr) { heap_caps_free(ptr); }
   #define EI_FOMO_AVAILABLE 1
 #endif
 
+// 1 = decode frames with the DC-only luma decoder (src/jpeg_dc_luma.cpp), as motion
+// detection does, and use jpg2rgb565 only for frames it cannot handle; 0 = always
+// jpg2rgb565, the 2.4.0 behaviour. The model input is 64x64 taken from a 1/8-scale
+// frame, so the 1/8 block means the DC decoder produces are all it ever needed.
+#ifndef PERSON_DC_DECODE
+#define PERSON_DC_DECODE 1
+#endif
+
+// How the frame is mapped onto the model input (PD_RESIZE_SQUASH = 0 or
+// PD_RESIZE_CROP = 1, see person_preprocess.h). Defaults to the resize mode the
+// linked model was trained with (EI_CLASSIFIER_RESIZE_MODE in model_metadata.h):
+// Edge Impulse applies it to every training and test image, so feeding the model
+// anything else changes the proportions of everything it sees. Before this switch
+// the firmware always squashed the 4:3 frame into the square input, while the
+// current model is FIT_SHORTEST (centre crop). Override with -DPD_RESIZE_MODE=0/1.
+#ifndef PD_RESIZE_MODE
+#  if defined(EI_FOMO_AVAILABLE) && defined(EI_CLASSIFIER_RESIZE_MODE) && \
+      defined(EI_CLASSIFIER_RESIZE_FIT_SHORTEST) && \
+      EI_CLASSIFIER_RESIZE_MODE == EI_CLASSIFIER_RESIZE_FIT_SHORTEST
+#    define PD_RESIZE_MODE PD_RESIZE_CROP
+#  elif defined(EI_FOMO_AVAILABLE) && defined(EI_CLASSIFIER_RESIZE_MODE) && \
+        defined(EI_CLASSIFIER_RESIZE_FIT_LONGEST) && \
+        EI_CLASSIFIER_RESIZE_MODE == EI_CLASSIFIER_RESIZE_FIT_LONGEST
+     // Letterboxing would put black bars into the input, which pdStretchContrast's
+     // histogram would then treat as scene content. Not implemented rather than
+     // silently squashed: set -DPD_RESIZE_MODE explicitly if you accept a mismatch.
+#    error "Model uses EI_CLASSIFIER_RESIZE_FIT_LONGEST (letterbox), which person_detection.cpp does not implement; define PD_RESIZE_MODE to override."
+#  else
+#    define PD_RESIZE_MODE PD_RESIZE_SQUASH
+#  endif
+#endif
+#if PD_RESIZE_MODE != PD_RESIZE_SQUASH && PD_RESIZE_MODE != PD_RESIZE_CROP
+#  error "PD_RESIZE_MODE must be PD_RESIZE_SQUASH (0) or PD_RESIZE_CROP (1)"
+#endif
+
 #ifdef INCLUDE_SD_CARD
 #include <SD.h>
 #endif
@@ -101,8 +138,8 @@ static SemaphoreHandle_t motionSem = NULL;
   #define PD_MODEL_H  PD_INPUT_SIZE
 #endif
 
-static uint8_t* decodeBuffer = NULL;   // RGB565 from JPEG decode
-static uint8_t* grayBuffer = NULL;     // Grayscale intermediate
+static uint8_t* decodeBuffer = NULL;   // RGB565 from jpg2rgb565 (fallback path only)
+static uint8_t* grayBuffer = NULL;     // 1/8-scale grey frame (DC decoder writes here directly)
 static uint8_t* fomoInput = NULL;      // PD_MODEL_W x PD_MODEL_H grayscale for FOMO
 
 // State
@@ -124,11 +161,27 @@ static bool burstArmed = false;
 // True once trackerUpdate() has run since the last trackerReset().
 static bool trackerDirty = false;
 
-#ifdef INCLUDE_TELEGRAM
-// PSRAM copy of the JPEG for the Telegram photo (allocated once, held), so the
-// ring slot is not held while telegramSendPhoto may do slow SD I/O.
+// PSRAM copy of a JPEG (IMG_JPEG_COPY_MAX, allocated once in personDetectInit and
+// held). Two uses, both so a ring slot is never held across slow work:
+//  - every analysed frame is copied here and its slot released BEFORE the decode
+//    (the motion task does the same). Holding the slot through a decode - and,
+//    with jpg2rgb565, through the wait for the shared decode lock - pinned one of
+//    the 3 ring slots and pushed the capture task towards ring-full drops.
+//  - the Telegram photo (telegramSendPhoto may do slow SD I/O). That overwrites the
+//    analysed frame, which is fine: the decode is finished by then.
+// NULL when the allocation failed: decode straight from the slot and release it
+// afterwards (the 2.4.0 behaviour).
 static uint8_t* jpegCopy = NULL;
+
+#if PERSON_DC_DECODE
+// Workspace of the DC-only decoder (Huffman tables, ~26 kB, PSRAM). Owned by this
+// task alone - motion has its own - which is what makes the decoder safe without
+// cameraDecodeLock(): jpeg_dc_luma keeps no globals, all its state is here.
+// NULL when the allocation failed: every frame then goes through jpg2rgb565.
+static JpegDcWork* dcWork = NULL;
+static uint32_t dcLastFallbackLog = 0;  // millis(), rate-limits the fallback log line
 #endif
+static uint32_t dcFallbacks = 0;  // frames the DC decoder could not handle (32-bit: read without a lock)
 
 // Drop tracker + temporal state, e.g. when the detector goes idle or is disabled:
 // stale tentative tracks must not combine with detections from a later event.
@@ -161,68 +214,8 @@ const char* personDecisionToString(PersonDecision decision) {
 }
 
 // --- Image processing helpers ---
-
-// Bilinear resize grayscale image to PD_INPUT_SIZE x PD_INPUT_SIZE
-static void bilinearResize(const uint8_t* src, int srcW, int srcH,
-                           uint8_t* dst, int dstW, int dstH) {
-    float xRatio = (float)(srcW - 1) / (float)(dstW - 1);
-    float yRatio = (float)(srcH - 1) / (float)(dstH - 1);
-
-    for (int y = 0; y < dstH; y++) {
-        float srcY = y * yRatio;
-        int y0 = (int)srcY;
-        int y1 = min(y0 + 1, srcH - 1);
-        float yFrac = srcY - y0;
-
-        for (int x = 0; x < dstW; x++) {
-            float srcX = x * xRatio;
-            int x0 = (int)srcX;
-            int x1 = min(x0 + 1, srcW - 1);
-            float xFrac = srcX - x0;
-
-            float top = src[y0 * srcW + x0] * (1.0f - xFrac) + src[y0 * srcW + x1] * xFrac;
-            float bot = src[y1 * srcW + x0] * (1.0f - xFrac) + src[y1 * srcW + x1] * xFrac;
-            dst[y * dstW + x] = (uint8_t)(top * (1.0f - yFrac) + bot * yFrac);
-        }
-    }
-}
-
-// Contrast-stretch the model input using the 1st/99th percentile of its histogram.
-//
-// FOMO was trained on well-exposed images. A night frame from this sensor occupies a
-// narrow band of the range (say 20..70), so every feature the model looks for is
-// compressed into a fraction of the input scale and scores hover just above the
-// UNCERTAIN threshold. Stretching that band to 0..255 recovers the contrast the model
-// expects, without touching the frame that gets saved or sent.
-//
-// Guard rails: if the band is already wide (>200) there is nothing to gain, and if it
-// is extremely narrow (<20) the "signal" is sensor noise and stretching it would
-// manufacture detail that is not there. Both cases are left alone.
-#define PD_STRETCH_MIN_RANGE  20
-#define PD_STRETCH_MAX_RANGE  200
-
-static void stretchContrast(uint8_t* img, int pixels) {
-    uint32_t hist[256] = {0};
-    for (int i = 0; i < pixels; i++) hist[img[i]]++;
-
-    const uint32_t tail = (uint32_t)(pixels * 0.01f);  // 1 % on each side
-    uint32_t acc = 0;
-    int lo = 0, hi = 255;
-    for (int v = 0; v < 256; v++) { acc += hist[v]; if (acc > tail) { lo = v; break; } }
-    acc = 0;
-    for (int v = 255; v >= 0; v--) { acc += hist[v]; if (acc > tail) { hi = v; break; } }
-
-    int range = hi - lo;
-    if (range < PD_STRETCH_MIN_RANGE || range > PD_STRETCH_MAX_RANGE) return;
-
-    // Precompute the mapping — 256 divisions instead of one per pixel.
-    uint8_t lut[256];
-    for (int v = 0; v < 256; v++) {
-        int out = ((v - lo) * 255) / range;
-        lut[v] = (uint8_t)(out < 0 ? 0 : (out > 255 ? 255 : out));
-    }
-    for (int i = 0; i < pixels; i++) img[i] = lut[img[i]];
-}
+// pdInputRect / pdBilinearResize / pdStretchContrast live in person_preprocess.h
+// so tools/jpeg_dc_test can exercise them on the host.
 
 bool personDetectInit() {
     decodeBuffer = (uint8_t*)ps_malloc(PD_DECODE_BUF_SZ);
@@ -238,6 +231,29 @@ bool personDetectInit() {
     }
 
     trackerInit();
+
+    // Optional buffers: without them the task still works, only slower or holding
+    // the ring slot longer, so a failure is logged and not fatal.
+    if (!jpegCopy) jpegCopy = (uint8_t*)ps_malloc(IMG_JPEG_COPY_MAX);
+    if (!jpegCopy) {
+        logCapture("[%s] No PSRAM for the %u kB JPEG copy buffer - decoding from the ring slot\n",
+                   TAG, (unsigned)(IMG_JPEG_COPY_MAX / 1024));
+    }
+    #if PERSON_DC_DECODE
+    dcWork = (JpegDcWork*)ps_malloc(sizeof(JpegDcWork));
+    if (dcWork) {
+        logCapture("[%s] Frame decoder: DC-only luma (jpg2rgb565 fallback for unsupported frames)\n",
+                   TAG);
+    } else {
+        logCapture("[%s] Frame decoder: jpg2rgb565 (no PSRAM for the %u B DC decoder workspace)\n",
+                   TAG, (unsigned)sizeof(JpegDcWork));
+    }
+    #else
+    logCapture("[%s] Frame decoder: jpg2rgb565 (DC decoder disabled at build time)\n", TAG);
+    #endif
+    logCapture("[%s] Model input: %s\n", TAG,
+               PD_RESIZE_MODE == PD_RESIZE_CROP ? "centre crop to the model aspect ratio (fit shortest)"
+                                                : "whole frame squashed");
 
 #ifdef EI_FOMO_AVAILABLE
     logCapture("[%s] Person detection initialized — EI FOMO model %dx%d, %d class(es)\n",
@@ -322,8 +338,11 @@ void personDetectTask(void* param) {
         }
 
         // Bound-check before decoding — jpg2rgb565 writes as much as the frame needs.
+        // The DC decoder is bounded by itself, but its 1-byte output must fit the
+        // grey buffer, which is half the size of the RGB565 one: same check.
         int decW = 0, decH = 0;
-        if (!imgDecodeFits(srcW, srcH, PD_DECODE_BUF_SZ, decW, decH)) {
+        if (!imgDecodeFits(srcW, srcH, PD_DECODE_BUF_SZ, decW, decH) ||
+            (size_t)decW * (size_t)decH > PD_GRAY_BUF_SZ) {
             ringBufferRelease(rh);
             logCapture("[%s] Frame %ux%u would decode to %dx%d, over buffer — skipping\n",
                           TAG, srcW, srcH, decW, decH);
@@ -333,48 +352,118 @@ void personDetectTask(void* param) {
 
         uint32_t t0 = millis();
 
-        // Step 1: JPEG -> RGB565 at 1/8 scale (decode serialized; tjpgd isn't reentrant)
-        bool decoded = false;
-        if (cameraDecodeLock()) {
-            decoded = jpg2rgb565(buf, len, decodeBuffer, JPG_SCALE_8X);
-            cameraDecodeUnlock();
+        // Copy the JPEG out and give the slot back before decoding (see jpegCopy).
+        // decW/decH were derived from the dimensions the ring reported for THIS
+        // frame, so they stay valid for the copy. The ring never holds a frame
+        // larger than IMG_JPEG_COPY_MAX (it is the slot size); the length check is
+        // only a guard.
+        const uint8_t* src = buf;
+        bool slotHeld = true;
+        if (jpegCopy && len > 0 && len <= IMG_JPEG_COPY_MAX) {
+            memcpy(jpegCopy, buf, len);
+            ringBufferRelease(rh);
+            slotHeld = false;
+            src = jpegCopy;
+            buf = NULL;   // the slot may be overwritten from here on
         }
-        ringBufferRelease(rh);
+
+        // Step 1: JPEG -> 1/8-scale grey frame in grayBuffer (decW x decH).
+        // decodeMs is the whole decode step: a failed DC attempt, the wait for the
+        // decode lock and the jpg2rgb565 fallback all count (the lock wait is 0
+        // whenever the DC decoder handles the frame, which is every frame from this
+        // camera's encoder).
+        uint32_t tDecode = millis();
+        bool decoded = false;
+        bool tryTjpgd = true;
+
+        #if PERSON_DC_DECODE
+        // No cameraDecodeLock(): the decoder's state lives in dcWork, which only
+        // this task touches. It writes luma straight into grayBuffer, so the RGB565
+        // buffer and the grey conversion are skipped too.
+        if (dcWork) {
+            int dw = 0, dh = 0;
+            JpegDcResult r = jpegDcLumaDecode(src, len, grayBuffer, PD_GRAY_BUF_SZ,
+                                              &dw, &dh, dcWork);
+            if (r == JDC_OK && dw == decW && dh == decH) {
+                decoded = true;
+                tryTjpgd = false;
+            } else {
+                // The header's own size disagreeing with what the ring reported
+                // for this frame means jpg2rgb565 would size its output from a
+                // number imgDecodeFits() never checked: skip the frame instead.
+                if (dw != 0 && (dw != decW || dh != decH)) tryTjpgd = false;
+                if (r == JDC_TOO_BIG) tryTjpgd = false;
+                dcFallbacks++;
+                if (dcLastFallbackLog == 0 || millis() - dcLastFallbackLog > 60000) {
+                    dcLastFallbackLog = millis();
+                    logCapture("[%s] DC decoder: %s (%dx%d, expected %dx%d), %s; %lu so far\n",
+                               TAG, jpegDcResultName(r), dw, dh, decW, decH,
+                               tryTjpgd ? "using jpg2rgb565" : "frame skipped",
+                               (unsigned long)dcFallbacks);
+                }
+            }
+        }
+        #endif
+
+        if (tryTjpgd) {
+            // tjpgd is not reentrant — serialize with the other decoding tasks.
+            if (cameraDecodeLock()) {
+                decoded = jpg2rgb565(src, len, decodeBuffer, JPG_SCALE_8X);
+                cameraDecodeUnlock();
+            }
+            // RGB565 -> grey (decW/decH validated above).
+            if (decoded) imgRgb565ToGrayscale(decodeBuffer, grayBuffer, decW, decH);
+        }
+        if (slotHeld) ringBufferRelease(rh);
+        uint32_t decodeMs = millis() - tDecode;
 
         if (!decoded) {
             vTaskDelay(pdMS_TO_TICKS(200));
             continue;
         }
 
-        // Step 2: RGB565 -> Grayscale (decW/decH already validated above)
-        imgRgb565ToGrayscale(decodeBuffer, grayBuffer, decW, decH);
+        // Step 2: the part of the frame the model sees (centre crop or whole frame,
+        // PD_RESIZE_MODE), bilinear-resized to the model input size.
+        uint32_t tPre = millis();
+        PdRect roi = pdInputRect(decW, decH, PD_MODEL_W, PD_MODEL_H, PD_RESIZE_MODE);
+        pdBilinearResize(grayBuffer, decW, roi, fomoInput, PD_MODEL_W, PD_MODEL_H);
 
-        // Step 3: Bilinear resize to model input size
-        bilinearResize(grayBuffer, decW, decH, fomoInput, PD_MODEL_W, PD_MODEL_H);
-
-        // Step 3b: normalize contrast so low-light frames reach the model with a
-        // usable dynamic range (see stretchContrast).
-        stretchContrast(fomoInput, PD_MODEL_W * PD_MODEL_H);
+        // Step 3: normalize contrast so low-light frames reach the model with a
+        // usable dynamic range (see pdStretchContrast).
+        pdStretchContrast(fomoInput, PD_MODEL_W * PD_MODEL_H);
+        uint32_t preprocessMs = millis() - tPre;
 
         // Step 4: FOMO inference (only when the EI model is linked in)
         Detection dets[TRACKER_MAX_DETECTIONS];
         int numDets = 0;
         float topScore = 0.0f;
+        uint32_t dspMs = 0;     // EI DSP block (0 without a model)
+        uint32_t inferMs = 0;   // EI network only (0 without a model)
 
 #ifdef EI_FOMO_AVAILABLE
-        // EI callback pulls normalized grayscale from our fomoInput buffer.
-        // FOMO with grayscale input expects a single-channel float per pixel in [0,1].
+        // EI callback pulls grayscale from our fomoInput buffer. The Edge Impulse
+        // image DSP block expects every pixel as a float holding packed 0xRRGGBB
+        // (extract_image_features_quantized does `(uint32_t)value >> 16 & 0xff`
+        // etc.), also for a grayscale model — it converts to gray itself. This used
+        // to pass value/255.0f, which truncates to 0 or 1: the model saw an all-black
+        // frame and could never detect anyone.
         signal_t signal;
         signal.total_length = PD_MODEL_W * PD_MODEL_H;
         signal.get_data = [](size_t offset, size_t length, float* out) -> int {
             for (size_t i = 0; i < length; i++) {
-                out[i] = (float)fomoInput[offset + i] / 255.0f;
+                uint32_t g = fomoInput[offset + i];
+                out[i] = (float)((g << 16) | (g << 8) | g);
             }
             return 0;
         };
 
         ei_impulse_result_t result = {};
         EI_IMPULSE_ERROR err = run_classifier(&signal, &result, false);
+        // EI's own timers: dsp_us = its image DSP block (packed RGB -> features),
+        // classification_us = the network alone, which is what an ESP-NN/arena
+        // investigation needs; millis() around run_classifier would mix the two.
+        dspMs = (uint32_t)(result.timing.dsp_us / 1000);
+        inferMs = (uint32_t)(result.timing.classification_us / 1000);
         if (err != EI_IMPULSE_OK) {
             logCapture("[%s] FOMO inference error: %d\n", TAG, err);
             vTaskDelay(pdMS_TO_TICKS(500));
@@ -400,6 +489,9 @@ void personDetectTask(void* param) {
         // the task still runs (buffers, motion cascade, cooldown) so it can
         // be smoke-tested end-to-end without the real inference backend.
 
+        // Total per-frame time, copy + decode + preprocess + inference: what
+        // inference_ms / person_inference_ms has always reported (since 2.x it
+        // started just before the decode). The parts are reported separately.
         uint32_t inferenceMs = millis() - t0;
 
         // Step 5: Update tracker
@@ -521,6 +613,10 @@ void personDetectTask(void* param) {
         res.raw_detections = numDets;
         res.top_score = topScore;
         res.inference_ms = inferenceMs;
+        res.decode_ms = decodeMs;
+        res.preprocess_ms = preprocessMs;
+        res.dsp_ms = dspMs;
+        res.infer_ms = inferMs;
         res.track_count = totalTracks;
         res.decision = decision;
 
@@ -543,6 +639,12 @@ PersonDetectResult getPersonDetectResult() {
     portENTER_CRITICAL(&pdMux);
     r = lastResult;
     portEXIT_CRITICAL(&pdMux);
+    #if PERSON_DC_DECODE
+    r.dc_decoder = (dcWork != NULL);
+    #else
+    r.dc_decoder = false;
+    #endif
+    r.decode_fallbacks = dcFallbacks;   // 32-bit, written only by the person task
     return r;
 }
 

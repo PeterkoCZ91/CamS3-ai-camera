@@ -13,6 +13,15 @@
 #include <string.h>
 #include "esp_camera.h"
 #include "img_converters.h"
+#include "jpeg_dc_luma.h"
+
+// 1 = decode frames with the DC-only luma decoder (src/jpeg_dc_luma.cpp) and use
+// jpg2rgb565 only for frames it cannot handle; 0 = always jpg2rgb565, the 2.4.0
+// behaviour. Build with -DMOTION_DC_DECODE=0 to rule the new decoder out when
+// chasing a motion problem.
+#ifndef MOTION_DC_DECODE
+#define MOTION_DC_DECODE 1
+#endif
 
 #ifdef INCLUDE_SD_CARD
 #include <SD.h>
@@ -41,7 +50,8 @@ static const char* TAG = "Motion";
 // decodeBuffer is sized for the MAX decoded JPEG output at JPG_SCALE_8X
 // (tjpgd writes source_W/8 * source_H/8 * 2 bytes and does not honour any
 // target-size hint). grayFrame stays at the analysis size — we subsample.
-static uint8_t*  decodeBuffer = NULL;  // RGB565 up to MAX_W*MAX_H*2
+// The DC decoder writes 1 byte per pixel into the same buffer, so it always fits.
+static uint8_t*  decodeBuffer = NULL;  // RGB565 or 8-bit luma, up to MAX_W*MAX_H*2
 static uint8_t*  grayFrame    = NULL;  // Grayscale 80x60 = 4800 bytes
 static uint8_t*  blockGrid    = NULL;  // Block averages 20x15 = 300 bytes
 static float*    bgModel      = NULL;  // EMA background model 20x15 floats
@@ -128,8 +138,9 @@ int motionDetectRoiActiveBlocks() { return roiActiveBlocks; }
 // motionDetectInit() and held. Two uses, both so a ring slot is never held across
 // slow work:
 //  - every analysed frame is copied here and its slot released BEFORE the decode.
-//    At QXGA a 1/8 decode takes ~0.65 s (1.1-1.7 s on core 0) and, worse, may first wait for the decode
-//    lock while the person/face task decodes; holding the slot all that time pinned
+//    At QXGA a jpg2rgb565 1/8 decode takes ~0.65 s (1.1-1.7 s on core 0) and, worse, may first wait
+//    for the decode lock while the person/face task decodes (the DC decoder is much
+//    faster, but jpg2rgb565 remains the fallback); holding the slot all that time pinned
 //    one of the 3 ring slots and pushed the capture task towards ring-full drops.
 //  - Telegram enqueue and SD writes (SD can block for hundreds of ms, and
 //    telegramSendPhoto may persist synchronously when its queue is full).
@@ -200,14 +211,34 @@ static void serviceMotionFallback() {
 }
 #endif  // INCLUDE_TELEGRAM
 
-// Box-filter (area-average) downsample from RGB565 at srcW x srcH to grayscale at
-// dstW x dstH. Used to bring the JPEG decoder's actual output (e.g. 200x150 at UXGA)
-// down to the motion analysis size (80x60). Averaging every source pixel that falls
-// into a destination cell avoids the aliasing / noise amplification that nearest-
-// neighbour caused on sensor-noise dominated scenes.
-static void rgb565SubsampleToGrayscale(const uint8_t* rgb565, int srcW, int srcH,
-                                       uint8_t* gray, int dstW, int dstH) {
-    const uint16_t* pixels = (const uint16_t*)rgb565;
+#if MOTION_DC_DECODE
+// Workspace of the DC-only decoder (Huffman lookup tables, ~26 kB, PSRAM). Owned by
+// the motion task alone, which is what makes the decoder safe without
+// cameraDecodeLock(): jpeg_dc_luma keeps no globals, all its state is here.
+// NULL when the allocation failed: every frame then goes through jpg2rgb565.
+static JpegDcWork* dcWork = NULL;
+static uint32_t dcFallbacks = 0;        // frames the DC decoder handed to jpg2rgb565
+static uint32_t dcLastFallbackLog = 0;  // millis(), rate-limits the fallback log line
+#endif
+
+// Pixel readers for subsampleToGrayscale: one per decoder output format.
+struct Rgb565Px {
+    static inline uint8_t gray(const uint8_t* buf, int i) {
+        return imgRgb565ToGray(((const uint16_t*)buf)[i]);
+    }
+};
+struct LumaPx {
+    static inline uint8_t gray(const uint8_t* buf, int i) { return buf[i]; }
+};
+
+// Box-filter (area-average) downsample from the decoder output at srcW x srcH to
+// grayscale at dstW x dstH. Used to bring the JPEG decoder's actual output (e.g.
+// 200x150 at UXGA) down to the motion analysis size (80x60). Averaging every source
+// pixel that falls into a destination cell avoids the aliasing / noise amplification
+// that nearest-neighbour caused on sensor-noise dominated scenes.
+template <typename Px>
+static void subsampleToGrayscale(const uint8_t* src, int srcW, int srcH,
+                                 uint8_t* gray, int dstW, int dstH) {
     for (int y = 0; y < dstH; y++) {
         int sy0 = (y * srcH) / dstH;
         int sy1 = ((y + 1) * srcH) / dstH;
@@ -219,9 +250,9 @@ static void rgb565SubsampleToGrayscale(const uint8_t* rgb565, int srcW, int srcH
             uint32_t sum = 0;
             int count = 0;
             for (int iy = sy0; iy < sy1; iy++) {
-                const uint16_t* row = pixels + iy * srcW;
+                int row = iy * srcW;
                 for (int ix = sx0; ix < sx1; ix++) {
-                    sum += imgRgb565ToGray(row[ix]);
+                    sum += Px::gray(src, row + ix);
                     count++;
                 }
             }
@@ -320,6 +351,19 @@ bool motionDetectInit() {
                    "(slot held during decode), no SD/Telegram motion photos\n",
                    TAG, (unsigned)(IMG_JPEG_COPY_MAX / 1024));
     }
+
+    #if MOTION_DC_DECODE
+    dcWork = (JpegDcWork*)ps_malloc(sizeof(JpegDcWork));
+    if (dcWork) {
+        logCapture("[%s] Frame decoder: DC-only luma (jpg2rgb565 fallback for unsupported frames)\n",
+                   TAG);
+    } else {
+        logCapture("[%s] Frame decoder: jpg2rgb565 (no PSRAM for the %u B DC decoder workspace)\n",
+                   TAG, (unsigned)sizeof(JpegDcWork));
+    }
+    #else
+    logCapture("[%s] Frame decoder: jpg2rgb565 (DC decoder disabled at build time)\n", TAG);
+    #endif
 
     // Initialize background model
     for (int i = 0; i < MOTION_GRID_SIZE; i++) {
@@ -427,22 +471,66 @@ void motionDetectTask(void* param) {
         lastAnalysedTs = frameTs;
         uint32_t t0 = millis();
 
-        // Step 1: JPEG decode to RGB565 with 1/8 scaling.
-        // tjpgd is not reentrant — serialize with other detection tasks.
+        // Step 1: JPEG decode at 1/8 scale.
         // Lock wait and decode are timed separately: a long decode_ms used to mix
         // "the decoder is slow at this resolution" with "another task held the lock",
-        // and the two need opposite fixes.
+        // and the two need opposite fixes. decode_ms is the whole decode step: a
+        // failed DC attempt plus the jpg2rgb565 fallback both count.
         bool decoded = false;
+        bool lumaOut = false;   // decodeBuffer holds 8-bit luma, not RGB565
+        bool tryTjpgd = true;
         uint32_t decodeWaitTime = 0;
         uint32_t decodeTime = 0;
-        if (cameraDecodeLock()) {
-            uint32_t tLocked = millis();
-            decodeWaitTime = tLocked - t0;
-            decoded = jpg2rgb565(src, len, decodeBuffer, JPG_SCALE_8X);
-            decodeTime = millis() - tLocked;
-            cameraDecodeUnlock();
-        } else {
-            decodeWaitTime = millis() - t0;
+
+        #if MOTION_DC_DECODE
+        // Why a purpose-built decoder (see jpeg_dc_luma.h): motion needs only a
+        // 1/8 grey image, i.e. one DC value per luma block. jpg2rgb565 spends
+        // ~0.65 s per QXGA frame in tjpgd's bit-serial Huffman decoder; skipping
+        // AC values by length with lookup tables does the same pass several times
+        // faster. bitbank2 JPEGDEC would also be faster, but it outputs RGB, adds
+        // a library, and gives no access to per-block coefficients (a later
+        // sharpness metric wants exactly those).
+        // No cameraDecodeLock(): the decoder keeps all state in dcWork, which only
+        // this task touches, so it cannot collide with tjpgd in other tasks.
+        if (dcWork) {
+            int dw = 0, dh = 0;
+            JpegDcResult r = jpegDcLumaDecode(src, len, decodeBuffer, IMG_DECODE_MAX_SZ,
+                                              &dw, &dh, dcWork);
+            decodeTime = millis() - t0;
+            if (r == JDC_OK && dw == decW && dh == decH) {
+                decoded = true;
+                lumaOut = true;
+                tryTjpgd = false;
+            } else {
+                // The header's own size disagreeing with what the ring reported
+                // for this frame means jpg2rgb565 would size its output from a
+                // number imgDecodeFits() never checked: skip the frame instead.
+                if (dw != 0 && (dw != decW || dh != decH)) tryTjpgd = false;
+                if (r == JDC_TOO_BIG) tryTjpgd = false;
+                dcFallbacks++;
+                if (dcLastFallbackLog == 0 || millis() - dcLastFallbackLog > 60000) {
+                    dcLastFallbackLog = millis();
+                    logCapture("[%s] DC decoder: %s (%dx%d, expected %dx%d), %s; %lu so far\n",
+                               TAG, jpegDcResultName(r), dw, dh, decW, decH,
+                               tryTjpgd ? "using jpg2rgb565" : "frame skipped",
+                               (unsigned long)dcFallbacks);
+                }
+            }
+        }
+        #endif
+
+        if (tryTjpgd) {
+            // tjpgd is not reentrant — serialize with other detection tasks.
+            uint32_t tWait = millis();
+            if (cameraDecodeLock()) {
+                uint32_t tLocked = millis();
+                decodeWaitTime = tLocked - tWait;
+                decoded = jpg2rgb565(src, len, decodeBuffer, JPG_SCALE_8X);
+                decodeTime += millis() - tLocked;
+                cameraDecodeUnlock();
+            } else {
+                decodeWaitTime = millis() - tWait;
+            }
         }
         if (slotHeld) ringBufferRelease(rh);
 
@@ -456,11 +544,18 @@ void motionDetectTask(void* param) {
 
         uint32_t t1 = millis();
 
-        // Step 2: RGB565 (decW x decH) -> Grayscale (MOTION_DECODE_W x MOTION_DECODE_H)
-        // with nearest-neighbour subsampling so the whole frame contributes, not
-        // just the top-left corner.
-        rgb565SubsampleToGrayscale(decodeBuffer, decW, decH,
-                                   grayFrame, MOTION_DECODE_W, MOTION_DECODE_H);
+        // Step 2: decoder output (decW x decH) -> Grayscale (MOTION_DECODE_W x
+        // MOTION_DECODE_H), box-filtered so the whole frame contributes, not just the
+        // top-left corner. The DC decoder's luma is the JPEG's own Y; the RGB565
+        // path loses the low bits of each channel first, so it reads ~3 levels
+        // darker on the same scene (measured on a real frame: 41.6 vs 45.0).
+        if (lumaOut) {
+            subsampleToGrayscale<LumaPx>(decodeBuffer, decW, decH,
+                                         grayFrame, MOTION_DECODE_W, MOTION_DECODE_H);
+        } else {
+            subsampleToGrayscale<Rgb565Px>(decodeBuffer, decW, decH,
+                                           grayFrame, MOTION_DECODE_W, MOTION_DECODE_H);
+        }
         taskYIELD();
 
         // Step 3: 4x4 block averaging
@@ -819,8 +914,9 @@ void motionDetectTask(void* param) {
         portEXIT_CRITICAL(&debugMux);
 
         // 200 ms pause between passes: 5 Hz when decode is fast, but each pass also
-        // costs a full decode, so at QXGA (~0.65 s decode on core 1) the loop runs at
-        // only ~1.2 Hz. Anything time-dependent must use real time, not frame counts.
+        // costs a full decode, so the rate depends on resolution and decoder (with
+        // jpg2rgb565 at QXGA, ~0.65 s on core 1, only ~1.2 Hz). Anything
+        // time-dependent must use real time, not frame counts.
         vTaskDelay(pdMS_TO_TICKS(200));
     }
 }
@@ -834,6 +930,13 @@ MotionDebugInfo getMotionDebugInfo() {
     portENTER_CRITICAL(&debugMux);
     info = debugInfo;
     portEXIT_CRITICAL(&debugMux);
+    #if MOTION_DC_DECODE
+    info.dc_decoder = (dcWork != NULL);
+    info.decode_fallbacks = dcFallbacks;   // 32-bit, written only by the motion task
+    #else
+    info.dc_decoder = false;
+    info.decode_fallbacks = 0;
+    #endif
     return info;
 }
 

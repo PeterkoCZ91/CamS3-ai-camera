@@ -308,12 +308,16 @@ static void healthWatchdog() {
         #ifdef INCLUDE_MOTION_DETECT
         MotionDebugInfo mdi = getMotionDebugInfo();
         #endif
+        #ifdef INCLUDE_PERSON_DETECT
+        // One snapshot, so total and parts in the line come from the same frame.
+        PersonDetectResult pdr = getPersonDetectResult();
+        #endif
         logCapture("[%s] Perf:"
                    #ifdef INCLUDE_MOTION_DETECT
                    " motion_events=%lu changed=%.1f%% bright=%.0f night=%d decode=%lums decode_wait=%lums analysis=%lums"
                    #endif
                    #ifdef INCLUDE_PERSON_DETECT
-                   " person_events=%lu tracks=%d infer=%lums last=%s"
+                   " person_events=%lu tracks=%d infer=%lums pd_decode=%lums pd_pre=%lums pd_dsp=%lums pd_nn=%lums last=%s"
                    #endif
                    "\n",
                    TAG
@@ -323,9 +327,11 @@ static void healthWatchdog() {
                    (unsigned long)mdi.decode_wait_ms, (unsigned long)mdi.analysis_ms
                    #endif
                    #ifdef INCLUDE_PERSON_DETECT
-                   , getPersonEventCount(), getPersonDetectResult().track_count,
-                   (unsigned long)getPersonDetectResult().inference_ms,
-                   personDecisionToString(getPersonDetectResult().decision)
+                   , getPersonEventCount(), pdr.track_count,
+                   (unsigned long)pdr.inference_ms, (unsigned long)pdr.decode_ms,
+                   (unsigned long)pdr.preprocess_ms, (unsigned long)pdr.dsp_ms,
+                   (unsigned long)pdr.infer_ms,
+                   personDecisionToString(pdr.decision)
                    #endif
                    );
     }
@@ -556,7 +562,16 @@ void setup() {
     #if defined(INCLUDE_PERSON_DETECT) && defined(INCLUDE_MOTION_DETECT) && !defined(LITE_MODE)
     if (personDetectInit()) {
         personDetectSetSemaphore(motionCascadeSem);
-        xTaskCreatePinnedToCoreWithCaps(personDetectTask, "persondet", 8192, NULL, 2, NULL, 0,
+        // Core 1, for the same reason as motion above: core 0 is ~98 % busy with
+        // Wi-Fi, lwIP, cam_task and the stream servers, and there the same 1/8
+        // decode took 1.4-1.7 s instead of ~0.65 s - CPU starvation, not the
+        // decoder. person_inference_ms of ~2.6 s at QXGA was mostly that.
+        // Priority 2 sits below capture (6) and motion (3), so frames and motion
+        // analysis are never delayed by an inference; it is above the Arduino loop
+        // (1), which therefore waits out one inference (~1-2 s, well inside the
+        // 20 s task watchdog) before its next pass - it only supervises Wi-Fi,
+        // health and OTA, none of which is that latency-sensitive.
+        xTaskCreatePinnedToCoreWithCaps(personDetectTask, "persondet", 8192, NULL, 2, NULL, 1,
                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         logCapture("[%s] Person detection task created\n", TAG);
     } else {

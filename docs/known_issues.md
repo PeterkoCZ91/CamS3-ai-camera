@@ -124,10 +124,11 @@ Sizes 18–21 (QHD, WQXGA, P_FHD, QSXGA) stay blocked: they belong to the 5 MP P
 and were never tested on this driver, and a persisted bad value can boot-loop the
 device. The old 2.0.17 driver produced 0 fps above UXGA; that limit is gone.
 
-Caveats of the large sizes: the on-device motion decode of a QXGA frame takes about
-0.65 s while A12 streams (since 2.4.0 on core 1; on core 0 in 2.3.0 it was 1.4-1.7 s
-under the same load, see `/api/tasks`), so motion runs at ~1.2 Hz there (detection
-is normally done by A12 from the stream), and each ring slot,
+Caveats of the large sizes: with `jpg2rgb565` the on-device motion decode of a QXGA
+frame takes about 0.65 s while A12 streams (2.4.0, core 1; on core 0 in 2.3.0 it was
+1.4-1.7 s under the same load, see `/api/tasks`), so motion runs at ~1.2 Hz there
+(detection is normally done by A12 from the stream). The unreleased DC-only motion
+decoder cuts that decode to 270-340 ms (measured). Each ring slot,
 detection copy buffer and stream copy is bigger, so free PSRAM drops by ~2 MB.
 
 ## 3. Streams and the WebSocket have no authentication

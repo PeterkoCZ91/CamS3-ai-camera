@@ -11,7 +11,13 @@ struct PersonDetectResult {
     int person_count;         // Number of confirmed tracked persons
     int raw_detections;       // Raw FOMO detections before tracking
     float top_score;          // Highest confidence
-    uint32_t inference_ms;    // Last FOMO inference time
+    uint32_t inference_ms;    // Last frame, total: JPEG copy + decode + preprocess + inference
+    uint32_t decode_ms;       // Last frame: decode step (DC decoder, or jpg2rgb565 incl. lock wait)
+    uint32_t preprocess_ms;   // Last frame: crop/resize to the model input + contrast stretch
+    uint32_t dsp_ms;          // Last frame: EI DSP block (result.timing.dsp_us; 0 without a model)
+    uint32_t infer_ms;        // Last frame: EI neural network only (result.timing.classification_us)
+    bool dc_decoder;          // DC-only luma decoder active (else jpg2rgb565 only)
+    uint32_t decode_fallbacks;  // Frames the DC decoder could not handle (since boot)
     int track_count;          // Active tracks (all states)
     PersonDecision decision;  // Last three-state classification
 };

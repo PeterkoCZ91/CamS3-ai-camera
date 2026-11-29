@@ -61,10 +61,12 @@ struct MotionDebugInfo {
     int consecutive_frames;      // Consecutive motion frames
     bool night_mode;             // Night suppression active
     bool training;               // Background model still training
-    uint32_t decode_ms;          // JPEG decode time (decoder only, lock held)
+    uint32_t decode_ms;          // JPEG decode step time (DC decoder and/or jpg2rgb565, without lock wait)
     uint32_t decode_wait_ms;     // Time spent waiting for the shared decode lock
     uint32_t analysis_ms;        // Motion analysis time
     uint32_t ghost_absorbed;     // Blocks forced into the background (since boot)
+    bool dc_decoder;             // DC-only luma decoder active (else jpg2rgb565 only)
+    uint32_t decode_fallbacks;   // Frames the DC decoder could not handle (since boot)
 };
 
 bool motionDetectInit();  // false = buffers not allocated, do NOT start the task

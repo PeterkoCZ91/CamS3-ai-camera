@@ -32,3 +32,9 @@ logs/
 *.mjpg
 !docs/**/*.jpg
 !docs/**/*.jpeg
+
+# Host decoder test: generated samples, binaries, and any real frames put in out/extra
+tools/jpeg_dc_test/out/
+
+# FOMO host ASan test: decoded scene, objects, binaries
+tools/fomo_host_test/out/

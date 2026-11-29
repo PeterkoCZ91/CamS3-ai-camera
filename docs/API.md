@@ -208,20 +208,29 @@ rather than omitted, so a consumer never has to test for key presence.
   "adaptive_threshold": 21.3, "active_blocks": 2, "clustered_blocks": 0,
   "consecutive_frames": 0, "night_mode": false, "training": false,
   "decode_ms": 41, "decode_wait_ms": 0, "analysis_ms": 3, "ghost_absorbed": 0,
+  "decoder": "dc", "decode_fallbacks": 0,
   "motion_detected": false, "event_count": 37
 }
 ```
 
 Example values are illustrative. The motion loop runs as fast as its JPEG decode
 allows plus a 200 ms pause, so its rate **depends on the resolution**: the design
-rate is 5 Hz, but a 1/8-scale decode of a QXGA (2048x1536) frame was measured at
-~0.65 s (`decode_ms` ~650, since v2.4.0 runs motion on core 1; 1.1-1.7 s before, on
-the busy core 0), so at QXGA motion is analysed at only ~1.2 Hz.
-Decode time grows roughly with the pixel count, so smaller sizes are proportionally
-faster; read `decode_ms` on your camera rather than assuming 5 Hz. `decode_ms` is the decoder alone (since
-v2.4.0; before, it also included waiting for the shared decode lock);
+rate is 5 Hz. With `jpg2rgb565` a 1/8-scale decode of a QXGA (2048x1536) frame was
+measured at ~0.65 s (`decode_ms` ~650 in v2.4.0 on core 1; 1.1-1.7 s before, on the
+busy core 0), so motion ran at only ~1.2 Hz there. Since the DC-only decoder
+(`"decoder": "dc"`, unreleased) QXGA `decode_ms` is 270-340 ms (measured under A12
+streaming load).
+Decode time grows roughly with the JPEG size, so smaller sizes are proportionally
+faster; read `decode_ms` on your camera rather than assuming 5 Hz. `decode_ms` is the
+whole decode step without lock waits (since v2.4.0; before, it also included waiting
+for the shared decode lock; with the DC decoder it includes a failed DC attempt plus
+the `jpg2rgb565` fallback);
 `decode_wait_ms` is the time spent waiting for that lock while the person/face task
-decoded. A large `decode_wait_ms` means contention, a large `decode_ms` means the
+decoded (0 when the DC decoder handled the frame: it needs no lock).
+`decoder` is `dc` when the DC-only luma decoder is active and `jpg2rgb565` when it
+was disabled at build time (`-DMOTION_DC_DECODE=0`) or its workspace could not be
+allocated; `decode_fallbacks` counts frames it handed to `jpg2rgb565` (or skipped)
+since boot and should stay 0 with this camera's JPEGs. A large `decode_wait_ms` means contention, a large `decode_ms` means the
 resolution is expensive. Both also appear in the serial/`/log` `Perf:` line as
 `decode=` and `decode_wait=`. `ghost_absorbed` counts blocks folded into the
 background after being flagged as motion for more than 60 s without a break (see
@@ -1144,7 +1153,14 @@ a stock `/api/status`. See `docs/known_issues.md`.
 | `person_detect_save_sd` | bool | |
 | `tracker_confirm_hits`, `tracker_max_misses`, `tracker_match_dist` | int | Settings echo |
 | `person_detected` | bool | Live |
-| `person_event_count`, `person_count`, `person_track_count`, `person_inference_ms` | int | Live |
+| `person_event_count`, `person_count`, `person_track_count` | int | Live |
+| `person_inference_ms` | int | Live. Last analysed frame, **total**: JPEG copy + decode + preprocessing + EI DSP + network (unchanged meaning; the parts are below) |
+| `person_decode_ms` | int | Last frame: decode step (DC-only luma decoder; on a fallback frame also the decode-lock wait and `jpg2rgb565` + grey conversion). *Unreleased* |
+| `person_preprocess_ms` | int | Last frame: crop/resize to the model input + contrast stretch. *Unreleased* |
+| `person_dsp_ms` | int | Last frame: Edge Impulse DSP block (`result.timing.dsp_us`). *Unreleased* |
+| `person_infer_ms` | int | Last frame: the neural network alone (`result.timing.classification_us`). *Unreleased* |
+| `person_decoder` | string | `dc` (DC-only luma decoder) or `jpg2rgb565` (disabled at build time with `-DPERSON_DC_DECODE=0`, or no PSRAM for its workspace). *Unreleased* |
+| `person_decode_fallbacks` | int | Frames the DC decoder handed to `jpg2rgb565` (or skipped) since boot; should stay 0. *Unreleased* |
 | `person_top_score` | float | Live |
 | `person_decision` | string | `NONE` / `UNCERTAIN` / `CONFIDENT` |
 | `person_last_detected` | bool | *alias* of the live detection flag |
@@ -1155,7 +1171,10 @@ a stock `/api/status`. See `docs/known_issues.md`.
 | `person_telegram_photo` | bool | *alias* of `telegram_photo_on_person` |
 
 Without `-DINCLUDE_PERSON_DETECT` the live keys are still emitted, as
-`false` / `0` / `"NONE"`.
+`false` / `0` / `"NONE"`, except the timing breakdown (`person_decode_ms` …
+`person_decode_fallbacks`), which is only present when person detection is built in.
+The same breakdown is in the serial/`/log` `Perf:` line as
+`infer=` (total) `pd_decode=` `pd_pre=` `pd_dsp=` `pd_nn=`.
 
 ### 6.10 Timelapse, MQTT, Telegram
 

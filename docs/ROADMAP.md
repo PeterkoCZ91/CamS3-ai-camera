@@ -54,6 +54,46 @@ internal RAM. Measured on a camera, free internal heap fell from ~103 kB (2.1.0)
     only worth building if the fixed zones prove too coarse). A front light stays the
     real answer.
 
+## Phase 5: faster, more reliable face unlock with A12
+
+The camera is the frame source and A12 does the recognition, so these steps aim at
+the time from "someone walks up" to "door opens" and at fewer failed face checks.
+Order: free CPU first (12), then use it (13, 14).
+
+12. **(measured, soaking) DC-only JPEG luma decoder** (`src/jpeg_dc_luma.cpp`, host
+    test `tools/jpeg_dc_test/run.sh`). Motion needs only a 1/8-scale luma image, so the
+    decoder reads just the DC coefficients and skips AC values by bit length. Host:
+    output identical to libjpeg's own 1/8 decode, ASan fuzzing clean. Device
+    (2026-11-28, QXGA, A12 streaming): `decode_ms` 270-340 ms instead of ~650 ms,
+    0 fallbacks. Done when `decode_fallbacks` stays 0 over several days and motion
+    behaves as before (brightness reads ~3 levels higher, see CHANGELOG). The person
+    task uses the same decoder (own workspace) and runs on core 1.
+13. **(shadow test since 2026-11-28) On-camera person detection as an early hint for
+    A12.** Two bugs fixed: the EON model export crashed the camera on the first
+    inference (heap corruption with ESP-NN on the ESP32-S3, same as on the DFR1154 in
+    May; the TensorFlow Lite Micro export of the same model runs), and the model was
+    fed an all-black image (pixels passed as 0..1 instead of packed `0xRRGGBB`).
+    Supervised test: no crash, a person scores 0.92-0.99, nothing on the empty hall.
+    Still too slow to help: 1.5-2.8 s per frame on core 0 with `jpg2rgb565`, so the
+    first CONFIDENT came 5 s after the door had already opened. Now on core 1 with the
+    DC decoder and a centre crop; `person_decode_ms`/`person_dsp_ms`/`person_infer_ms`
+    will show the new split. Running in shadow (A12 only forces an extra YOLO on
+    `person_uncertain`, never unlocks on it) with an external guard that disables it if
+    the camera reboots. Done when a few days show no crash, few false alarms (dusk,
+    night, no IR) and a first detection before the PIR sensor; otherwise drop it.
+14. **(A12 side, shadow mode since 2026-11-28) Pick the sharpest frame for face
+    recognition.** In the PIR window A12 decodes ~10 frames/s but a face check uses
+    only the newest one every 0.5 s. A12 now scores each frame's face region
+    (Laplacian variance, <1 ms) and logs what recognition would have scored on the
+    sharpest one, without changing the unlock path. Turn it on only if the shadow log
+    shows higher scores and fewer "not recognised" results. Camera side stays out of
+    it: a per-frame sharpness header is not affordable at 11 fps; a per-block AC
+    energy from step 12's decoder is the cheap option if it is ever needed.
+
+Ideas, not scheduled: a low-resolution continuous stream plus full-resolution face
+crops on request (less Wi-Fi load on core 0, less decode work in A12); stacking
+frames at dusk to cut noise (the board has no IR, so it cannot help in the dark).
+
 ## Done in 2.4.0 (from a field review of a QXGA camera, 2026-11-28)
 
 - `/health` no longer degrades on a rare oversize frame (§9); ring slots 768 kB.

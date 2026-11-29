@@ -34,7 +34,15 @@ comment out `-DINCLUDE_PERSON_DETECT` in `platformio.ini`.
 
 ## 2. Deploy as an Arduino library
 
-1. Go to **Deployment** → **Arduino library** → **Build**.
+1. Go to **Deployment** → **Arduino library**. Under the build options, **turn the EON
+   Compiler off** (export the plain TensorFlow Lite Micro model), then **Build**.
+
+   > **Do not use the EON export on the ESP32-S3.** With the ESP-NN kernels the EON
+   > code corrupts the heap next to its tensor arena; the camera panics on the first
+   > inference (assert in `multi_heap_free` when `tflite_learn_*_reset` frees the
+   > arena). Seen on two ESP32-S3 boards with the same model; the TensorFlow Lite Micro
+   > export of the same model runs without it. Check
+   > `model-parameters/model_metadata.h`: `EI_CLASSIFIER_COMPILED` must be `0`.
 2. Download the generated ZIP (`ei-<project>-arduino-1.x.x.zip`).
 3. Extract it so that the contents land directly inside
    `lib/ei-person-fomo/`. The final layout must be:

@@ -160,14 +160,14 @@ The full HTTP surface — every endpoint, parameter and JSON schema — is in
 ## Architecture
 
 One capture task feeds a PSRAM ring buffer; every other consumer reads from it.
-Capture and motion share core 1 with the Arduino loop; everything else runs on core 0,
+Capture, motion and person detection share core 1 with the Arduino loop; everything else runs on core 0,
 which also carries Wi-Fi and lwIP (`/api/tasks` shows the per-core load).
 
 | Task | Core | Prio | Stack | Job |
 |---|---|---|---|---|
 | `capture` | 1 | 6 | 4 kB | `esp_camera_fb_get()` → ring buffer, FPS accounting, deferred sensor writes |
 | `motion` | 1 | 3 | 6 kB | JPEG decode, background model, ROI, triggers the cascade |
-| `persondet` | 0 | 2 | 8 kB | FOMO inference + tracker, waits on the cascade semaphore |
+| `persondet` | 1 | 2 | 8 kB | JPEG decode, FOMO inference + tracker, waits on the cascade semaphore (core 1: core 0 is near saturation) |
 | `facedet` | 0 | 2 | 8 kB | only when `INCLUDE_FACE_DETECT` is on (off by default) |
 | `timelapse` | 0 | 2 | 4 kB | interval capture to SD |
 | `telegram` | 0 | 2 | 8 kB | send queue + `getUpdates` polling |
@@ -256,10 +256,13 @@ Motion is the cheap gate; FOMO only runs on frames motion already flagged.
 ### Motion detection (`src/motion_detect.cpp`)
 
 Runs at up to 5 Hz: each pass is a JPEG decode, the analysis and a 200 ms pause, so
-the real rate **depends on the resolution**. At QXGA (2048×1536) the 1/8-scale decode
-alone takes ~0.65 s (on core 1 since v2.4.0; 1.1-1.7 s on the busy core 0 before), so
-motion is analysed at only ~1.2 Hz there; smaller sizes
-are proportionally faster. `decode_ms` in `/api/motion/debug` shows the real cost.
+the real rate **depends on the resolution**. Frames are decoded by a small DC-only
+decoder (`src/jpeg_dc_luma.cpp`): it reads the JPEG's Huffman data but keeps only one
+luma value per 8x8 block, which is exactly the 1/8-scale grey image motion needs, and
+falls back to `jpg2rgb565` for JPEG types it does not handle. With `jpg2rgb565` alone a
+QXGA (2048×1536) decode took ~0.65 s (v2.4.0, core 1) and motion ran at ~1.2 Hz; the DC
+decoder takes 270-340 ms there (measured under A12 streaming load), so motion runs at
+roughly 2 Hz. `decode_ms` in `/api/motion/debug` shows the real cost.
 
 1. **Copy** the newest JPEG out of its ring slot and release the slot at once, so a
    slow decode (or a wait for the shared decode lock) never pins one of the three

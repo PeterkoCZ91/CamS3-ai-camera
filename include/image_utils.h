@@ -45,7 +45,10 @@ static inline bool imgDecodeFits(uint16_t srcW, uint16_t srcH, size_t bufBytes,
     return (size_t)decW * (size_t)decH * 2u <= bufBytes;
 }
 
-// RGB565 (big-endian, as produced by jpg2rgb565) -> 8-bit luma, BT.601.
+// RGB565 as produced by jpg2rgb565 -> 8-bit luma, BT.601. The pixel is read as a
+// native (little-endian) uint16_t: jpg2rgb565 calls esp_jpeg with
+// swap_color_bytes = 0, which stores the low byte first (checked in the
+// esp_jpeg output callback disassembly, arduino-esp32 3.3.9).
 // Fixed point: (77R + 150G + 29B) >> 8 with the 5/6-bit channels scaled to 8.
 static inline uint8_t imgRgb565ToGray(uint16_t pixel) {
     uint8_t r = (pixel >> 11) & 0x1F;
