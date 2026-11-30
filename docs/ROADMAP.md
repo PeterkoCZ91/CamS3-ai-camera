@@ -72,11 +72,25 @@ internal RAM. Measured on a camera, free internal heap fell from ~103 kB (2.1.0)
       residents (same person median similarity 0.62, other person at most 0.39);
       A12's SFace on the same 38: 36 right, 2 rejected. MSRMNP alone finds almost
       nothing in door frames (4/140): it expects a face that fills the image.
-      Open before step b: **internal RAM** (esp-dl holds ~70 kB permanently, ~125 kB
-      at peak; the camera has ~94 kB free today), **false accepts of strangers**
-      (not measured: needs an impostor set), landmark yield (38 of 62), PSRAM
-      (~4.5 MB for models and buffers; `SPIRAM_XIP_FROM_PSRAM` must stay off), and
-      the esp-dl decoder's ~400 kpx limit (decode scaled or crop first). PlatformIO's
+      **Memory, measured with this firmware's allocation policy** (arduino-esp32
+      3.3.9: allocations up to 4 kB stay internal) and a PSRAM task stack:
+      - Internal RAM: ~70 kB if the models load under that policy (many small
+        objects), **~3.5 kB** if every malloc goes to PSRAM while they load
+        (`heap_caps_malloc_extmem_enable(0)`, restored to 4096 afterwards); per frame
+        <= 18 kB transient in blocks of <= 3 kB; stack use ~3.5 kB, PSRAM stack works;
+        no speed change. The camera has ~104 kB free, so this is solved.
+      - PSRAM: esp-dl copies the weights from flash by default (~3.2 MB for the three
+        models). With `param_copy = false` they stay in flash: **~1.6 MB** (ESPDet 224
+        ~0.45, MSRMNP ~0.17, MFN ~0.94), identical features, ~50 ms slower per frame.
+        The camera has ~2.2 MB PSRAM free at QXGA with FOMO running. Add a scaled
+        decode for detection (1/4 = 512x384, ~0.6 MB) and a decode of the face region
+        only for recognition (~0.3 MB): ~2.5 MB peak, so it fits **in place of FOMO**
+        (which frees its buffers, including a 768 kB frame copy) or with a smaller ring.
+      - `SPIRAM_XIP_FROM_PSRAM` must stay off (it puts the 6 MB image into PSRAM).
+      Still open before step b: **decoding a QXGA frame on the camera** (the spike
+      decoded small crops in ~95 ms; tjpgd needs ~0.65 s for a QXGA frame even at
+      1/8, so measure esp-dl's decoder with scaling/cropping), **false accepts of
+      strangers** (needs an impostor set), landmark yield (38 of 62). PlatformIO's
       SCons build fails on esp-dl; plain CMake works.
    b. Integration into this Arduino build (pioarduino component handling), on
       core 1 in place of FOMO.
@@ -173,7 +187,8 @@ Rough order by value for the face-unlock use case, with what each one needs:
    shipped but unmeasured; a single daytime session with `/frame` snapshots decides
    whether they help or whether only a front light does.
 4. **Standalone face recognition** (step 7): the spike says the ESP32-S3 can do it in
-   ~0.5 s per frame; next are the impostor test and the internal-RAM question.
+   ~0.5 s per frame and it fits in memory in place of FOMO; next are the QXGA decode
+   and the impostor test.
 5. **Telegram certificate validation** (step 10): heap headroom is back (~94 kB free,
    ~53 kB largest block), so the precondition is met; needs a measurement of the
    handshake's peak heap with person detection running.
