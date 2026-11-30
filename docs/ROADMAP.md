@@ -24,6 +24,11 @@ promise; reorder freely.
   ~110 ms, ~550 ms in total (2.4.0: 1.5-2.8 s). Open: the motion decoder fell back
   30 times (see step 12), and the 191 person events still have to be matched
   against A12's PIR and door log to count false alarms and lead time (step 13).
+- **Soak restarted 2026-11-30 22:16:** the test camera now runs the build with the
+  fallback diagnostics and the Telegram `telegram_allowed_user_ids` allow-list
+  (commit cf8dbcc, OTA of the firmware only, config kept). Samples every 5 min for
+  72 h; evaluate after ~2026-12-03: reboots/panics, heap drift, and
+  `fallback_last_reason` / `fallback_counts` from `/api/motion/debug`.
 - **Release gate for 2.5.0:** soak ends without a reboot or panic; the cause of the
   motion fallbacks is known and harmless (or fixed); FOMO either shows few false
   alarms and some lead over PIR, or ships disabled by default (the decoder and the
