@@ -27,7 +27,8 @@ promise; reorder freely.
 - **Release gate for 2.5.0:** soak ends without a reboot or panic; the cause of the
   motion fallbacks is known and harmless (or fixed); FOMO either shows few false
   alarms and some lead over PIR, or ships disabled by default (the decoder and the
-  crash fixes are worth releasing on their own). Then: version bump, CHANGELOG
+  crash fixes are worth releasing on their own; decided 2026-11-30: off by default).
+  Then: version bump, CHANGELOG
   `[Unreleased]` -> `[2.5.0]`, tag, check that CI attaches the binaries.
 
 ## Phase 0: the arduino-esp32 3.3.9 port (released in 2.2.0)
@@ -52,10 +53,38 @@ internal RAM. Measured on a camera, free internal heap fell from ~103 kB (2.1.0)
 
 ## Phase 2: features that are half built
 
-7. **Face detection via a FOMO model (§1, §12).** Train a face model in Edge
-   Impulse with the existing person-detection pipeline (`docs/fomo_setup.md`) and
-   run it through `src/person_detection.cpp`. Removes the dead esp-dl code path.
-   Done when a face event reaches A12 and Telegram on the device.
+7. **Standalone face recognition on the camera (§1, §12)** - the goal is a camera
+   that can open a door without A12, for users of this repository who do not run a
+   companion. A FOMO model cannot do it: it says *someone* is there, not *who*.
+   The candidate is Espressif's esp-dl (`human_face_detect` + `human_face_recognition`,
+   the models behind ESP-WHO), which now targets ESP-IDF 5.5, the IDF this firmware
+   has built on since 2.2.0; the old esp-dl path is what stops at `#error` today.
+   Published figures for the ESP32-S3: detection ~40 ms, recognition ~255-290 ms
+   per face. Steps:
+   a. **(done 2026-11-30, feasible with caveats) Feasibility spike**, outside this
+      repository: a bare ESP-IDF 5.5.4 project on a spare ESP32-S3 N16R8 board, fed
+      140 labelled person crops from the door camera (two residents, five arrivals).
+      Best pipeline: ESPDet pico 224 (face box, ~133 ms) -> MSRMNP on a crop around
+      the box (five landmarks, ~44 ms) -> MFN feature (~251 ms); with the JPEG decode
+      ~0.5 s per frame, the budget FOMO uses today. ESPDet found a face in 62 crops
+      (A12's YuNet: 68, none that YuNet missed); landmarks came out for 38. Matching
+      against frames from *other* arrivals: 38/38 right, no confusion between the two
+      residents (same person median similarity 0.62, other person at most 0.39);
+      A12's SFace on the same 38: 36 right, 2 rejected. MSRMNP alone finds almost
+      nothing in door frames (4/140): it expects a face that fills the image.
+      Open before step b: **internal RAM** (esp-dl holds ~70 kB permanently, ~125 kB
+      at peak; the camera has ~94 kB free today), **false accepts of strangers**
+      (not measured: needs an impostor set), landmark yield (38 of 62), PSRAM
+      (~4.5 MB for models and buffers; `SPIRAM_XIP_FROM_PSRAM` must stay off), and
+      the esp-dl decoder's ~400 kpx limit (decode scaled or crop first). PlatformIO's
+      SCons build fails on esp-dl; plain CMake works.
+   b. Integration into this Arduino build (pioarduino component handling), on
+      core 1 in place of FOMO.
+   c. Liveness: esp-dl returns five keypoints, enough for the parallax check A12
+      already uses against photos.
+   d. Security before any lock action: no default password, authenticated API and
+      MQTT, an explicit opt-in. A camera that opens a door is a different threat
+      model from one that sends pictures.
 
 ## Phase 3: security hardening
 
@@ -115,9 +144,13 @@ Order: free CPU first (12), then use it (13, 14).
     the camera reboots. Done when a few days show no crash, few false alarms (dusk,
     night, no IR) and a first detection before the PIR sensor; otherwise drop it.
     **Status 2026-11-30:** 37 h without a crash; ~550 ms per frame on core 1 (decode
-    ~180, inference ~110). 191 person events so far; not yet compared with A12's
-    PIR/door timestamps, so neither the false-alarm rate nor the lead time is known.
-14. **(A12 side, shadow mode since 2026-11-28) Pick the sharpest frame for face
+    ~180, inference ~110). **Verdict 2026-11-30** (28 PIR arrivals): the camera's first
+    person event came 3-10 s *after* PIR on every fresh arrival, so there is no lead
+    to gain; 25 of 28 arrivals were caught within 30 s; 125 of 191 events had no one
+    at the door (PIR and YOLO quiet), mostly at dusk and night. As an early hint for
+    A12 it is useless; as a standalone person detector it is not reliable enough to
+    notify on. Ship 2.5.0 with person detection off by default (experimental).
+14. **(measured, no gain) Pick the sharpest frame for face
     recognition.** In the PIR window A12 decodes ~10 frames/s but a face check uses
     only the newest one every 0.5 s. A12 now scores each frame's face region
     (Laplacian variance, <1 ms) and logs what recognition would have scored on the
@@ -125,22 +158,22 @@ Order: free CPU first (12), then use it (13, 14).
     shows higher scores and fewer "not recognised" results. Camera side stays out of
     it: a per-frame sharpness header is not affordable at 11 fps; a per-block AC
     energy from step 12's decoder is the cheap option if it is ever needed.
+    **Verdict 2026-11-30** (1267 shadow checks): mean score +0.005, the threshold
+    flips 13 times one way and 9 the other. Stays off. The unlock itself takes 0.6 s
+    from the first good frontal face plus 1.3-4.3 s for the lock; the time goes to
+    people not facing the camera, which no frame choice fixes.
 
 ## Where we can go next (after 2.5.0)
 
 Rough order by value for the face-unlock use case, with what each one needs:
 
-1. **Use the FOMO hint for real** (if step 13 shows lead time): let A12 start its
-   face pipeline on `person_uncertain`/CONFIDENT instead of waiting for PIR. A12-side
-   change only; the camera already publishes the hint.
-2. **Sharpest-frame selection on** (step 14), if the shadow log shows a clear gain.
-   A12-side change only.
+1. ~~Use the FOMO hint in A12~~ and ~~sharpest-frame selection~~: both measured,
+   no gain (steps 13 and 14).
 3. **Backlit faces, daylight measurement** (step 11): the `ae_metering` modes are
    shipped but unmeasured; a single daytime session with `/frame` snapshots decides
    whether they help or whether only a front light does.
-4. **Face detection via a FOMO model** (step 7): now realistic, since person FOMO
-   runs at ~0.5 s on core 1. Needs a trained face model (Edge Impulse, TFLite Micro
-   export, never EON).
+4. **Standalone face recognition** (step 7): the spike says the ESP32-S3 can do it in
+   ~0.5 s per frame; next are the impostor test and the internal-RAM question.
 5. **Telegram certificate validation** (step 10): heap headroom is back (~94 kB free,
    ~53 kB largest block), so the precondition is met; needs a measurement of the
    handshake's peak heap with person detection running.
