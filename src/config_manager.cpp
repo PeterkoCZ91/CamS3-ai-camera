@@ -292,6 +292,7 @@ void sanitizeConfig() {
     c.telegram.active_start_hour = sClampI(c.telegram.active_start_hour, 0, 23);
     c.telegram.active_end_hour   = sClampI(c.telegram.active_end_hour, 0, 23);
     c.telegram.poll_interval_ms  = sClampI(c.telegram.poll_interval_ms, 1000, 15000);
+    if (!telegramUserIdsValid(c.telegram.allowed_user_ids)) c.telegram.allowed_user_ids = "";
 
     c.idle_fps   = sClampI(c.idle_fps, 1, 30);
     c.active_fps = sClampI(c.active_fps, 1, 30);
@@ -312,6 +313,15 @@ bool httpUserValid(const String& u) {
     for (size_t i = 0; i < u.length(); i++) {
         unsigned char c = (unsigned char)u[i];
         if (c == ':' || c < 0x20 || c == 0x7F) return false;
+    }
+    return true;
+}
+
+bool telegramUserIdsValid(const String& s) {
+    if (s.length() > 120) return false;
+    for (size_t i = 0; i < s.length(); i++) {
+        char ch = s[i];
+        if (!((ch >= '0' && ch <= '9') || ch == ',' || ch == ' ')) return false;
     }
     return true;
 }
@@ -473,6 +483,8 @@ static void applyConfigDoc(JsonDocument& doc, bool fromRestore) {
         appConfig.telegram.active_start_hour = tg["active_start_hour"] | TELEGRAM_ACTIVE_START_DEFAULT;
         appConfig.telegram.active_end_hour   = tg["active_end_hour"]   | TELEGRAM_ACTIVE_END_DEFAULT;
         appConfig.telegram.poll_interval_ms  = tg["poll_interval_ms"]  | TELEGRAM_POLL_INTERVAL_MS_DEFAULT;
+        // Absent in configs written before the key existed -> empty (no restriction).
+        appConfig.telegram.allowed_user_ids  = tg["allowed_user_ids"]  | "";
     }
 
     // Auth (passwords from NVS for security).
@@ -658,6 +670,7 @@ void configToJson(JsonDocument& doc) {
     tg["active_start_hour"] = appConfig.telegram.active_start_hour;
     tg["active_end_hour"]   = appConfig.telegram.active_end_hour;
     tg["poll_interval_ms"]  = appConfig.telegram.poll_interval_ms;
+    tg["allowed_user_ids"]  = appConfig.telegram.allowed_user_ids;
 
     // Auth (user only; password in NVS)
     JsonObject auth = doc["auth"].to<JsonObject>();

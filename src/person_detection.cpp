@@ -182,6 +182,7 @@ static JpegDcWork* dcWork = NULL;
 static uint32_t dcLastFallbackLog = 0;  // millis(), rate-limits the fallback log line
 #endif
 static uint32_t dcFallbacks = 0;  // frames the DC decoder could not handle (32-bit: read without a lock)
+static JpegDcFallbackStats dcStats;  // why (last + per-reason counters); person task is the only writer
 
 // Drop tracker + temporal state, e.g. when the detector goes idle or is disabled:
 // stale tentative tracks must not combine with detections from a later event.
@@ -394,6 +395,7 @@ void personDetectTask(void* param) {
                 if (dw != 0 && (dw != decW || dh != decH)) tryTjpgd = false;
                 if (r == JDC_TOO_BIG) tryTjpgd = false;
                 dcFallbacks++;
+                jpegDcStatsRecord(&dcStats, r, dcWork, dw, dh, decW, decH, len, millis());
                 if (dcLastFallbackLog == 0 || millis() - dcLastFallbackLog > 60000) {
                     dcLastFallbackLog = millis();
                     logCapture("[%s] DC decoder: %s (%dx%d, expected %dx%d), %s; %lu so far\n",
@@ -645,6 +647,7 @@ PersonDetectResult getPersonDetectResult() {
     r.dc_decoder = false;
     #endif
     r.decode_fallbacks = dcFallbacks;   // 32-bit, written only by the person task
+    r.fallback = dcStats;               // single writer, torn read tolerated (diagnostic)
     return r;
 }
 

@@ -236,6 +236,25 @@ resolution is expensive. Both also appear in the serial/`/log` `Perf:` line as
 background after being flagged as motion for more than 60 s without a break (see
 the README, motion detection).
 
+Fallback diagnostics (unreleased; same keys with a `person_` prefix in `/api/status`).
+They explain *why* `decode_fallbacks` moved, since the log line is rate-limited to
+one per minute. All describe the **last** fallback unless noted; values are 0 / `-1`
+/ `"none"` / empty until one happens:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `fallback_last_ago_s` | int | Seconds since the last fallback, `-1` = none since boot |
+| `fallback_last_reason` | string | `size_mismatch` (decoded, but the header size differs from the ring's), `unsupported`, `corrupt`, `too_big` or `none` |
+| `fallback_last_line` | int | Line in `src/jpeg_dc_luma.cpp` (same firmware version) of the `return` that rejected the frame; 0 for `size_mismatch` |
+| `fallback_last_marker` | int | Last JPEG marker byte parsed before the failure (218 = SOS, 196 = DHT, ...); 0 = none |
+| `fallback_last_jpeg_bytes` | int | JPEG size of that frame |
+| `fallback_last_w8`, `fallback_last_h8` | int | Size from the JPEG's own SOF, in 1/8 scale (pixels / 8); 0 = SOF not reached |
+| `fallback_last_exp_w8`, `fallback_last_exp_h8` | int | Size the ring reported for the frame, same scale |
+| `fallback_last_ncomp` | int | Components in the SOF (0 = not parsed) |
+| `fallback_last_sampling` | string | Per-component `h<<4\|v` in hex, e.g. `22,11,11` = 4:2:0 |
+| `fallback_last_dri` | int | Restart interval seen (0 = none) |
+| `fallback_counts` | object | Since boot, per reason: `size_mismatch`, `unsupported`, `corrupt`, `too_big` |
+
 `GET /api/tasks` — auth. FreeRTOS run-time statistics per task (the precompiled
 arduino-esp32 3.3.x libraries enable `CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS`,
 `USE_TRACE_FACILITY` and `VTASKLIST_INCLUDE_COREID`):
@@ -487,6 +506,7 @@ they are stored and reported but nothing consumes them.
 | `motion_notify_start_hour` | int | 0 … 23 | Legacy alias of `telegram_active_start` |
 | `motion_notify_end_hour` | int | 0 … 23 | Legacy alias of `telegram_active_end` |
 | `telegram_poll_interval` | int | 1000 … 15000 | Milliseconds between `getUpdates` polls |
+| `telegram_allowed_user_ids` | string | ≤ 120 chars, digits, commas, spaces | Comma-separated Telegram user ids (`from.id`) allowed to send commands. **Empty clears the list** (anyone in `telegram_chat_id` may command, the old behaviour); an invalid list is ignored. Matters in group chats, where the chat id alone admits every member |
 | `telegram_bot_token` | string | – | **Empty = unchanged.** Encrypted NVS |
 | `telegram_chat_id` | string | – | **Empty = unchanged.** Encrypted NVS |
 
@@ -1161,6 +1181,7 @@ a stock `/api/status`. See `docs/known_issues.md`.
 | `person_infer_ms` | int | Last frame: the neural network alone (`result.timing.classification_us`). *Unreleased* |
 | `person_decoder` | string | `dc` (DC-only luma decoder) or `jpg2rgb565` (disabled at build time with `-DPERSON_DC_DECODE=0`, or no PSRAM for its workspace). *Unreleased* |
 | `person_decode_fallbacks` | int | Frames the DC decoder handed to `jpg2rgb565` (or skipped) since boot; should stay 0. *Unreleased* |
+| `person_fallback_*` | mixed | Why the DC decoder fell back: the same keys as the motion debug table in the motion debug table (section 5.1) with a `person_` prefix (`person_fallback_last_reason`, `person_fallback_counts`, ...). Only with person detection built in. *Unreleased* |
 | `person_top_score` | float | Live |
 | `person_decision` | string | `NONE` / `UNCERTAIN` / `CONFIDENT` |
 | `person_last_detected` | bool | *alias* of the live detection flag |

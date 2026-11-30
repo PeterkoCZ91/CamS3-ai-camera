@@ -61,6 +61,37 @@ static const char* TAG = "WebSrv";
 static AsyncWebServer server(HTTP_PORT);
 static AsyncWebSocket ws("/ws");
 
+#if defined(INCLUDE_MOTION_DETECT) || defined(INCLUDE_PERSON_DETECT)
+// Why the DC-only decoder handed frames elsewhere (diagnostics for the rare
+// fallbacks, see jpeg_dc_luma.h). `prefix` is "" for motion, "person_" for person.
+// Sizes are the 1/8-scale grid (JPEG pixels / 8). fallback_last_line is a line in
+// src/jpeg_dc_luma.cpp of the same firmware version.
+static void addDcFallbackStats(JsonDocument& doc, const char* prefix, const JpegDcFallbackStats& st) {
+    char k[48];
+    auto key = [&](const char* name) { snprintf(k, sizeof(k), "%s%s", prefix, name); return k; };
+    static const char* const slotNames[JDC_STAT_SLOTS] = {"size_mismatch", "unsupported", "corrupt", "too_big"};
+    uint32_t last = st.lastMs;
+    uint32_t now = millis();
+    doc[key("fallback_last_ago_s")] = last ? (int)((now - last) / 1000) : -1;
+    doc[key("fallback_last_reason")] = last ? slotNames[st.lastSlot < JDC_STAT_SLOTS ? st.lastSlot : 0] : "none";
+    doc[key("fallback_last_line")] = st.lastLine;
+    doc[key("fallback_last_marker")] = st.lastMarker;   // last JPEG marker byte parsed (e.g. 218 = 0xDA SOS)
+    doc[key("fallback_last_jpeg_bytes")] = st.lastLen;
+    doc[key("fallback_last_w8")] = st.lastDw;
+    doc[key("fallback_last_h8")] = st.lastDh;
+    doc[key("fallback_last_exp_w8")] = st.lastExpW;
+    doc[key("fallback_last_exp_h8")] = st.lastExpH;
+    doc[key("fallback_last_ncomp")] = st.lastNcomp;
+    doc[key("fallback_last_sampling")] = st.lastNcomp
+        ? (st.lastNcomp == 1 ? String(st.lastSampling[0], HEX)
+                             : String(st.lastSampling[0], HEX) + "," + String(st.lastSampling[1], HEX) + "," + String(st.lastSampling[2], HEX))
+        : String("");
+    doc[key("fallback_last_dri")] = st.lastDri;
+    JsonObject c = doc[key("fallback_counts")].to<JsonObject>();
+    for (int i = 0; i < JDC_STAT_SLOTS; i++) c[slotNames[i]] = st.counts[i];
+}
+#endif
+
 // Forward declarations
 static void setupApiRoutes();
 static void setupWebSocket();
@@ -385,6 +416,7 @@ static String buildStatusJson() {
     doc["person_infer_ms"]      = pdRes.infer_ms;
     doc["person_decoder"]       = pdRes.dc_decoder ? "dc" : "jpg2rgb565";
     doc["person_decode_fallbacks"] = pdRes.decode_fallbacks;
+    addDcFallbackStats(doc, "person_", pdRes.fallback);
     doc["person_track_count"]  = pdRes.track_count;
     doc["person_top_score"]    = pdRes.top_score;
     doc["person_decision"]     = personDecisionToString(pdRes.decision);
@@ -431,6 +463,7 @@ static String buildStatusJson() {
     doc["telegram_active_start"]     = appConfig.telegram.active_start_hour;
     doc["telegram_active_end"]       = appConfig.telegram.active_end_hour;
     doc["telegram_poll_interval"]    = appConfig.telegram.poll_interval_ms;
+    doc["telegram_allowed_user_ids"] = appConfig.telegram.allowed_user_ids;
     // Lets the UI show "token stored" without ever shipping the token itself.
     doc["telegram_token_set"]        = appConfig.telegram.bot_token.length() > 0;
     doc["telegram_chat_id_set"]      = appConfig.telegram.chat_id.length() > 0;
@@ -877,6 +910,18 @@ static void handleApiSettings(AsyncWebServerRequest* request, uint8_t* data, siz
             if (tz != appConfig.tz) { appConfig.tz = tz; tzChanged = true; needSave = true; }
         } else {
             appliedKeys.remove("timezone");   // rejected -> shows up in `ignored`
+        }
+    }
+
+    // Telegram command allow-list. Unlike the secret fields an empty string is applied
+    // (clears the restriction); an invalid list is rejected and shows up in `ignored`.
+    if (ok("telegram_allowed_user_ids", doc["telegram_allowed_user_ids"].is<const char*>())) {
+        String ids = doc["telegram_allowed_user_ids"].as<String>();
+        ids.trim();
+        if (telegramUserIdsValid(ids)) {
+            if (ids != appConfig.telegram.allowed_user_ids) { appConfig.telegram.allowed_user_ids = ids; needSave = true; }
+        } else {
+            appliedKeys.remove("telegram_allowed_user_ids");
         }
     }
 
@@ -1487,6 +1532,7 @@ static void handleApiMotionDebug(AsyncWebServerRequest* request) {
     doc["ghost_absorbed"]      = info.ghost_absorbed;
     doc["decoder"]             = info.dc_decoder ? "dc" : "jpg2rgb565";
     doc["decode_fallbacks"]    = info.decode_fallbacks;
+    addDcFallbackStats(doc, "", info.fallback);
     doc["motion_detected"]     = isMotionDetected();
     doc["event_count"]         = getMotionEventCount();
     String result;

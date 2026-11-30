@@ -218,6 +218,7 @@ static void serviceMotionFallback() {
 // NULL when the allocation failed: every frame then goes through jpg2rgb565.
 static JpegDcWork* dcWork = NULL;
 static uint32_t dcFallbacks = 0;        // frames the DC decoder handed to jpg2rgb565
+static JpegDcFallbackStats dcStats;     // why (last + per-reason counters); motion task is the only writer
 static uint32_t dcLastFallbackLog = 0;  // millis(), rate-limits the fallback log line
 #endif
 
@@ -508,6 +509,7 @@ void motionDetectTask(void* param) {
                 if (dw != 0 && (dw != decW || dh != decH)) tryTjpgd = false;
                 if (r == JDC_TOO_BIG) tryTjpgd = false;
                 dcFallbacks++;
+                jpegDcStatsRecord(&dcStats, r, dcWork, dw, dh, decW, decH, len, millis());
                 if (dcLastFallbackLog == 0 || millis() - dcLastFallbackLog > 60000) {
                     dcLastFallbackLog = millis();
                     logCapture("[%s] DC decoder: %s (%dx%d, expected %dx%d), %s; %lu so far\n",
@@ -933,9 +935,11 @@ MotionDebugInfo getMotionDebugInfo() {
     #if MOTION_DC_DECODE
     info.dc_decoder = (dcWork != NULL);
     info.decode_fallbacks = dcFallbacks;   // 32-bit, written only by the motion task
+    info.fallback = dcStats;               // single writer, torn read tolerated (diagnostic)
     #else
     info.dc_decoder = false;
     info.decode_fallbacks = 0;
+    memset(&info.fallback, 0, sizeof(info.fallback));
     #endif
     return info;
 }

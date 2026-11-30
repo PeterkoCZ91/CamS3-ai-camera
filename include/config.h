@@ -206,6 +206,10 @@ struct TelegramSettings {
     int active_start_hour    = TELEGRAM_ACTIVE_START_DEFAULT;  // 0-23
     int active_end_hour      = TELEGRAM_ACTIVE_END_DEFAULT;    // 0-23, supports overnight wrap
     int poll_interval_ms     = TELEGRAM_POLL_INTERVAL_MS_DEFAULT;
+    // Comma-separated Telegram user ids (message "from.id") allowed to send commands.
+    // Empty = anyone in the configured chat, the behaviour before this key existed.
+    // Matters in group chats, where chat_id alone admits every member.
+    String allowed_user_ids;
 };
 
 struct AuthSettings {
@@ -254,6 +258,8 @@ void sanitizeConfig();
 // UTC for a rule it cannot parse — but it keeps quotes, spaces and control
 // characters out of config.json, the status JSON and the environment.
 bool timezoneValid(const String& tz);
+// Telegram user id list: digits, commas and spaces only (a leading '-' is not a user id).
+bool telegramUserIdsValid(const String& s);
 
 // Apply appConfig.tz to the C library (setenv TZ + tzset). Safe to call at
 // any time; localtime() users pick the new rule up on their next call.

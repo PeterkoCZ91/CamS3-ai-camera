@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 #include <freertos/semphr.h>
+#include "jpeg_dc_luma.h"
 
 enum class PersonDecision : uint8_t { NONE = 0, UNCERTAIN = 1, CONFIDENT = 2 };
 
@@ -18,6 +19,7 @@ struct PersonDetectResult {
     uint32_t infer_ms;        // Last frame: EI neural network only (result.timing.classification_us)
     bool dc_decoder;          // DC-only luma decoder active (else jpg2rgb565 only)
     uint32_t decode_fallbacks;  // Frames the DC decoder could not handle (since boot)
+    JpegDcFallbackStats fallback;  // Why: per-reason counters and details of the last one
     int track_count;          // Active tracks (all states)
     PersonDecision decision;  // Last three-state classification
 };

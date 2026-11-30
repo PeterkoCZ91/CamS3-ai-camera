@@ -147,7 +147,9 @@ Order: free CPU first (12), then use it (13, 14).
     (2026-11-28, QXGA, A12 streaming): `decode_ms` 270-340 ms instead of ~650 ms,
     0 fallbacks. Done when `decode_fallbacks` stays 0 over several days and motion
     behaves as before (brightness reads ~3 levels higher, see CHANGELOG). The person
-    task uses the same decoder (own workspace) and runs on core 1.
+    task uses the same decoder (own workspace) and runs on core 1. Fallback
+    diagnostics (last reason, header/ring sizes, per-reason counters) are in
+    `/api/motion/debug` and `/api/status`, to tell a decoder gap from a bad frame.
     **Status 2026-11-30:** decode ~180 ms per QXGA frame, but `decode_fallbacks`
     reached 30 in 37 h (the person task, which samples fewer frames, reports 0). The
     reason is logged at most once a minute and had already scrolled out of the

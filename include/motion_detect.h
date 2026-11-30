@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 #include <freertos/semphr.h>
+#include "jpeg_dc_luma.h"
 
 // Motion analysis size (grid): 80x60 grayscale -> 20x15 block grid (4x4 averaging).
 // The JPEG decoder writes at (sensor_W/8 x sensor_H/8); at UXGA that's 200x150
@@ -67,6 +68,7 @@ struct MotionDebugInfo {
     uint32_t ghost_absorbed;     // Blocks forced into the background (since boot)
     bool dc_decoder;             // DC-only luma decoder active (else jpg2rgb565 only)
     uint32_t decode_fallbacks;   // Frames the DC decoder could not handle (since boot)
+    JpegDcFallbackStats fallback;  // Why: per-reason counters and details of the last one
 };
 
 bool motionDetectInit();  // false = buffers not allocated, do NOT start the task

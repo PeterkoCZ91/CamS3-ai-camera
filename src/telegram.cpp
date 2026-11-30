@@ -734,6 +734,23 @@ static void tgAckUpdates(int64_t id) {
 
 // discardOnly: boot-time pass — advance lastUpdateId past stale updates, run nothing.
 // Returns number of updates seen.
+// True when `id` is in appConfig.telegram.allowed_user_ids (comma-separated decimals).
+// No String allocation: walks the list with strtoll. An id of 0 (missing "from") never matches.
+static bool userIdAllowed(int64_t id) {
+    if (id == 0) return false;
+    const char* p = appConfig.telegram.allowed_user_ids.c_str();
+    while (*p) {
+        while (*p == ' ' || *p == ',') p++;
+        if (!*p) break;
+        char* end = nullptr;
+        long long v = strtoll(p, &end, 10);
+        if (end == p) break;
+        if (v == id) return true;
+        p = end;
+    }
+    return false;
+}
+
 static int checkTelegramUpdates(bool discardOnly = false) {
     if (!isTelegramConnected() || !isWiFiConnected()) return 0;
 
@@ -799,6 +816,15 @@ static int checkTelegramUpdates(bool discardOnly = false) {
             if (fromChatId != ourChatId) {
                 logCapture("[%s] Unauthorized chat_id: %lld\n", TAG, (long long)fromChatId);
                 continue;
+            }
+
+            // Optional per-user allow-list (group chats: chat_id alone admits every member).
+            if (appConfig.telegram.allowed_user_ids.length() > 0) {
+                int64_t fromUser = msg["from"]["id"].as<int64_t>();
+                if (!userIdAllowed(fromUser)) {
+                    logCapture("[%s] Command from user %lld not in allow-list\n", TAG, (long long)fromUser);
+                    continue;
+                }
             }
 
             const char* text = msg["text"] | "";

@@ -367,6 +367,11 @@
                         <input type="text" id="telegram_chat_id" placeholder="123456789">
                         <small data-i18n="settings.telegram.chat_id_hint">Get from @userinfobot</small>
                     </div>
+                    <div class="fg">
+                        <label for="telegram_allowed_user_ids" data-i18n="settings.telegram.allowed_users">Allowed user IDs</label>
+                        <input type="text" id="telegram_allowed_user_ids" autocomplete="off" maxlength="120" placeholder="123456789, 987654321">
+                        <small data-i18n="settings.telegram.allowed_users_hint">Optional. Only these Telegram users may send commands (matters in a group chat). Empty = anyone in the chat. Comma-separated numeric IDs.</small>
+                    </div>
                     <div class="toggle-row">
                         <label for="telegram_notify_on_motion" data-i18n="settings.telegram.notify_motion">Notify on motion</label>
                         <label class="toggle"><input type="checkbox" id="telegram_notify_on_motion" checked><span class="slider"></span></label>
@@ -412,7 +417,7 @@
                     </div>
                     <div class="fg">
                         <label for="mqtt_server" data-i18n="settings.mqtt.server">MQTT server</label>
-                        <input type="text" id="mqtt_server" placeholder="192.168.1.100">
+                        <input type="text" id="mqtt_server" placeholder="192.0.2.10">
                     </div>
                     <div class="fg">
                         <label for="mqtt_port" data-i18n="settings.mqtt.port">Port</label>
@@ -611,6 +616,7 @@
         setVal('mqtt_topic_prefix', d.mqtt_topic_prefix || 'cams3');
         setVal('mqtt_user', d.mqtt_user || '');
         setChk('mqtt_tls_enabled', d.mqtt_tls_enabled);
+        setVal('telegram_allowed_user_ids', d.telegram_allowed_user_ids || '');
         setVal('timezone', d.timezone || '');
         const tn = document.getElementById('time_now');
         if (tn) tn.textContent = d.time_synced ? T('settings.time.now') + ' ' + d.local_time
@@ -692,6 +698,7 @@
             telegram_cooldown: getVal('telegram_cooldown'),
             telegram_active_start: getVal('telegram_active_start'),
             telegram_active_end: getVal('telegram_active_end'),
+            telegram_allowed_user_ids: getVal('telegram_allowed_user_ids'),
             mqtt_enabled: getChk('mqtt_enabled'),
             mqtt_port: getVal('mqtt_port'),
             mqtt_topic_prefix: getStr('mqtt_topic_prefix'),
