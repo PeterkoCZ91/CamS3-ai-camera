@@ -7,6 +7,9 @@ a camera without installing PlatformIO. They are built by
 `docs/fomo_setup.md`). If you want person detection, build from source
 (`docs/FIRST_FLASH.md`).
 
+The first release with attached images is 2.5.0: the workflow failed on the 2.4.0
+tag (fixed afterwards), so 2.4.0 has to be built from source.
+
 | File | What it is | Use it for |
 | --- | --- | --- |
 | `cams3-factory.bin` | Bootloader + partition table + `boot_app0` + firmware + web UI filesystem, merged | First install over USB, at offset `0x0` |

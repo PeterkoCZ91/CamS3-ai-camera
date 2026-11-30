@@ -5,6 +5,9 @@ All notable changes to this firmware. Versions follow semantic versioning, where
 
 ## [Unreleased]
 
+### Fixed
+- Release workflow: `tools/release_images.py` stopped with "metadata has no extra.application_offset", because pioarduino does not report that field. The app offset now comes from the `ota_0` partition when the metadata lacks it (and must still agree with it when present). 2.4.0 was released without binaries because of this.
+
 ### Changed
 - **Person detection fed the model an all-black image.** The Edge Impulse image DSP block expects every pixel as a float holding packed `0xRRGGBB` (also for a grayscale model); the firmware passed `value / 255.0`, which truncates to 0, so FOMO could never detect anyone. Fixed in `src/person_detection.cpp`. On a live QXGA camera a person now scores 0.92-0.99.
 - **Person detection crashed the camera with an EON model export.** Edge Impulse's EON-compiled model plus the ESP-NN kernels corrupts the heap on the ESP32-S3 (panic on the first inference). Use the TensorFlow Lite Micro export; `docs/fomo_setup.md` now says so.
