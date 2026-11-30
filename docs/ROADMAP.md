@@ -87,10 +87,21 @@ internal RAM. Measured on a camera, free internal heap fell from ~103 kB (2.1.0)
         only for recognition (~0.3 MB): ~2.5 MB peak, so it fits **in place of FOMO**
         (which frees its buffers, including a 768 kB frame copy) or with a smaller ring.
       - `SPIRAM_XIP_FROM_PSRAM` must stay off (it puts the 6 MB image into PSRAM).
-      Still open before step b: **decoding a QXGA frame on the camera** (the spike
-      decoded small crops in ~95 ms; tjpgd needs ~0.65 s for a QXGA frame even at
-      1/8, so measure esp-dl's decoder with scaling/cropping), **false accepts of
-      strangers** (needs an impostor set), landmark yield (38 of 62). PlatformIO's
+      **Whole QXGA frames**: esp-dl's decoder (esp_new_jpeg) decodes a 200 kB QXGA
+      frame in 16-line blocks in ~412 ms with ~9 kB internal RAM (its built-in 1/4
+      and 1/2 scaling need 67 and 124 kB internal RAM, unusable here; tjpgd needs
+      ~0.65 s even at 1/8). Pipeline on the board: pass 1 decodes in blocks and
+      averages down to 512x384 for ESPDet; pass 2 decodes again, copies only the face
+      region at full resolution and stops below it; landmarks and MFN run on that
+      region. On 140 frames built from the test crops pasted into a real QXGA frame at
+      their original size: faces found in 65 (62 on the crops, so 1/4 scale costs
+      nothing; faces are 128-348 px wide in QXGA), 37 with landmarks, 37/37
+      recognised, no confusion; **~1.37 s per frame** (pass 1 ~590 ms, detection 141,
+      pass 2 ~300, landmarks 44, MFN 292), internal RAM peak ~9.7 kB. Untried
+      savings: reuse the previous frame's face region (one pass, -300 ms). On the
+      camera it shares core 1 with capture and motion, so expect more.
+      Still open before step b: **false accepts of strangers** (needs an impostor
+      set), landmark yield (37 of 65). PlatformIO's
       SCons build fails on esp-dl; plain CMake works.
    b. Integration into this Arduino build (pioarduino component handling), on
       core 1 in place of FOMO.
@@ -187,8 +198,8 @@ Rough order by value for the face-unlock use case, with what each one needs:
    shipped but unmeasured; a single daytime session with `/frame` snapshots decides
    whether they help or whether only a front light does.
 4. **Standalone face recognition** (step 7): the spike says the ESP32-S3 can do it in
-   ~0.5 s per frame and it fits in memory in place of FOMO; next are the QXGA decode
-   and the impostor test.
+   ~1.4 s per whole QXGA frame and it fits in memory in place of FOMO; next is the
+   impostor test.
 5. **Telegram certificate validation** (step 10): heap headroom is back (~94 kB free,
    ~53 kB largest block), so the precondition is met; needs a measurement of the
    handshake's peak heap with person detection running.
