@@ -105,8 +105,15 @@ internal RAM. Measured on a camera, free internal heap fell from ~103 kB (2.1.0)
       pass 2 ~300, landmarks 44, MFN 292), internal RAM peak ~9.7 kB. Untried
       savings: reuse the previous frame's face region (one pass, -300 ms). On the
       camera it shares core 1 with capture and motion, so expect more.
-      Still open before step b: **false accepts of strangers** (needs an impostor
-      set), landmark yield (37 of 65). PlatformIO's
+      **Impostor test (2026-11-30):** 600 strangers from the public LFW set (one image
+      per identity, 477 with landmarks) against the 140-image resident gallery: best
+      similarity to a resident median 0.16, p99 0.31, **max 0.42**; false accepts 6 at
+      0.30, 2 at 0.35, 1 at 0.40, **0 at 0.45**. Residents (38 images) pass 34 at 0.4 but
+      only 28 at 0.5, so a 0.45 threshold leaves about half of the resident frames
+      accepted. 0 of 477 bounds the rate only below ~0.6 %, not enough on its own for a
+      lock; LFW is not door-camera quality (no kids, relatives, dusk, photo attack).
+      Still open before step b: a door-camera impostor set (guests, relatives), landmark
+      yield (37 of 65; 80 % of the LFW crops). PlatformIO's
       SCons build fails on esp-dl; plain CMake works.
    b. Integration into this Arduino build (pioarduino component handling), on
       core 1 in place of FOMO.
