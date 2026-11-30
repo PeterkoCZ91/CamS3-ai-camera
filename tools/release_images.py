@@ -15,7 +15,8 @@ Writes to --out:
 
 Nothing is hardcoded about the flash layout: the bootloader, partition table and
 boot_app0 offsets come from the platform's FLASH_EXTRA_IMAGES (metadata
-`extra.flash_images`), the app offset from `extra.application_offset`, and the
+`extra.flash_images`), the app offset from `extra.application_offset` (or the
+ota_0 partition when the platform does not report it, as pioarduino does), and the
 filesystem offset from the built partitions.bin. The flash mode/frequency/size in
 the bootloader header are kept exactly as the build produced them, and the result
 is checked byte for byte against the platform's own firmware.factory.bin.
@@ -98,17 +99,19 @@ def main() -> None:
     for off, path in images:
         if not path.is_file():
             die(f"flash image {path} (offset {off:#x}) does not exist")
-    app_offset = int(extra.get("application_offset", "0"), 0)
-    if not app_offset:
-        die("metadata has no extra.application_offset")
-
     part_bin = next((p for _, p in images if p.name == "partitions.bin"), None)
     if part_bin is None:
         die("partitions.bin is not among the flash images")
     table = parse_partitions(part_bin)
 
     ota0 = [e for e in table if e[0] == APP_TYPE and e[1] == APP_SUBTYPE_OTA0]
-    if not ota0 or ota0[0][2] != app_offset:
+    if not ota0:
+        die(f"no ota_0 partition in {part_bin}")
+    # pioarduino (arduino-esp32 3.x) leaves extra.application_offset out of the
+    # metadata; the app then goes where the bootloader boots it, ota_0. When the
+    # platform does report an offset, it must agree with the table.
+    app_offset = int(extra.get("application_offset", "0"), 0) or ota0[0][2]
+    if ota0[0][2] != app_offset:
         die(f"application_offset {app_offset:#x} does not match ota_0 in {part_bin}")
     app_size = ota0[0][3]
     if firmware.stat().st_size > app_size:
