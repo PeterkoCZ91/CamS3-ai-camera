@@ -36,6 +36,17 @@ promise; reorder freely.
   Then: version bump, CHANGELOG
   `[Unreleased]` -> `[2.5.0]`, tag, check that CI attaches the binaries.
 
+## Waiting on (2026-12-01)
+
+| What | Waiting for | Then |
+| --- | --- | --- |
+| **2.5.0 release** | Soak on the test camera ends ~2026-12-03 22:33 (10 h so far: no reboot, no panic, heap 94-112 kB, 0 fallbacks overnight) | Read `soak-2026-11-30.csv` and `fallback_counts`; bump version, CHANGELOG, tag, push after the owner's go-ahead, check that CI attaches binaries (first run of the fixed `release.yml`) |
+| **Motion fallback cause** (step 12) | Daytime traffic; the 37 earlier fallbacks came mostly by day | `corrupt` = truncated frame (harmless); `unsupported` = decoder gap, fix with the host test `tools/jpeg_dc_test/run.sh` |
+| **Backlit faces** (step 11) | Owner: one daytime session with a person in front of a bright wall, `/frame` snapshots per `ae_metering` mode | Change the default or record the result in known_issues §15 |
+| **Standalone face recognition** (step 7) | Owner's decision whether to continue, plus a door-camera impostor set (guests, relatives) | Impostor test on LFW is done (0 of 477 false accepts at 0.45, but only about half of resident frames pass); next is 7b integration |
+| **Push** | Owner: local commits are not pushed on purpose | Run the github-push skill, check CI |
+| **Telegram certificate validation** (step 10) | A measurement of peak heap during the handshake | Implement behind a setting |
+
 ## Phase 0: the arduino-esp32 3.3.9 port (released in 2.2.0)
 
 The port to pioarduino 55.03.39 (arduino-esp32 3.3.9 / ESP-IDF 5.5.4) shipped in
