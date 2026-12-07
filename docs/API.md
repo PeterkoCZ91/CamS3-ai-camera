@@ -1175,13 +1175,13 @@ a stock `/api/status`. See `docs/known_issues.md`.
 | `person_detected` | bool | Live |
 | `person_event_count`, `person_count`, `person_track_count` | int | Live |
 | `person_inference_ms` | int | Live. Last analysed frame, **total**: JPEG copy + decode + preprocessing + EI DSP + network (unchanged meaning; the parts are below) |
-| `person_decode_ms` | int | Last frame: decode step (DC-only luma decoder; on a fallback frame also the decode-lock wait and `jpg2rgb565` + grey conversion). *Unreleased* |
-| `person_preprocess_ms` | int | Last frame: crop/resize to the model input + contrast stretch. *Unreleased* |
-| `person_dsp_ms` | int | Last frame: Edge Impulse DSP block (`result.timing.dsp_us`). *Unreleased* |
-| `person_infer_ms` | int | Last frame: the neural network alone (`result.timing.classification_us`). *Unreleased* |
-| `person_decoder` | string | `dc` (DC-only luma decoder) or `jpg2rgb565` (disabled at build time with `-DPERSON_DC_DECODE=0`, or no PSRAM for its workspace). *Unreleased* |
-| `person_decode_fallbacks` | int | Frames the DC decoder handed to `jpg2rgb565` (or skipped) since boot; should stay 0. *Unreleased* |
-| `person_fallback_*` | mixed | Why the DC decoder fell back: the same keys as the motion debug table in the motion debug table (section 5.1) with a `person_` prefix (`person_fallback_last_reason`, `person_fallback_counts`, ...). Only with person detection built in. *Unreleased* |
+| `person_decode_ms` | int | Last frame: decode step (DC-only luma decoder; on a fallback frame also the decode-lock wait and `jpg2rgb565` + grey conversion). *Since 2.5.0* |
+| `person_preprocess_ms` | int | Last frame: crop/resize to the model input + contrast stretch. *Since 2.5.0* |
+| `person_dsp_ms` | int | Last frame: Edge Impulse DSP block (`result.timing.dsp_us`). *Since 2.5.0* |
+| `person_infer_ms` | int | Last frame: the neural network alone (`result.timing.classification_us`). *Since 2.5.0* |
+| `person_decoder` | string | `dc` (DC-only luma decoder) or `jpg2rgb565` (disabled at build time with `-DPERSON_DC_DECODE=0`, or no PSRAM for its workspace). *Since 2.5.0* |
+| `person_decode_fallbacks` | int | Frames the DC decoder handed to `jpg2rgb565` (or skipped) since boot; normally 0; occasional `corrupt` (a truncated frame) is harmless. *Since 2.5.0* |
+| `person_fallback_*` | mixed | Why the DC decoder fell back: the same keys as the motion debug table in the motion debug table (section 5.1) with a `person_` prefix (`person_fallback_last_reason`, `person_fallback_counts`, ...). Only with person detection built in. *Since 2.5.0* |
 | `person_top_score` | float | Live |
 | `person_decision` | string | `NONE` / `UNCERTAIN` / `CONFIDENT` |
 | `person_last_detected` | bool | *alias* of the live detection flag |

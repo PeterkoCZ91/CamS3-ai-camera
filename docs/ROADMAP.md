@@ -14,7 +14,7 @@ promise; reorder freely.
   tag after the fix (2.5.0) is the first real test of the workflow. Do not attach
   locally built images to a release: they embed the build machine's absolute paths
   (`__FILE__`), only the CI build is clean.
-- **Next release (2.5.0), not pushed yet:** the DC-only luma decoder for motion and
+- **Release 2.5.0 (prepared 2026-12-07, soak passed: no panic/wdt, 41 fallbacks in 6 days, all `corrupt`, 0 `unsupported`; one unexplained `POWERON` reset 2026-12-03, no brownout):** the DC-only luma decoder for motion and
   person, the FOMO input and crash fixes, person detection on core 1 (CHANGELOG
   `[Unreleased]`, Phase 5 steps 12 and 13). It waits for the soak below.
 - **Soak on the test camera** (QXGA, streaming to A12, FOMO in shadow since

@@ -5,6 +5,14 @@ All notable changes to this firmware. Versions follow semantic versioning, where
 
 ## [Unreleased]
 
+## [2.5.0] — 2026-12-07
+
+### Upgrading
+- Flash both `firmware.bin` and the LittleFS image (the Telegram allow-list field is new in the UI); same steps as for 2.4.0: back up with `GET /api/config/backup`, flash, restore. Release binaries are attached by CI.
+- Person detection stays **off by default**; only the FOMO input and crash fixes are in this release. The DC decoder is on by default (`-DMOTION_DC_DECODE=0` / `-DPERSON_DC_DECODE=0` restore the old path).
+- 72 h soak on a QXGA camera streaming to A12: no panic, no watchdog reset, no dropped frames, heap 85-115 kB without drift. Motion fell back to `jpg2rgb565` ~6 times a day, always `corrupt` (a truncated frame), never `unsupported`.
+
+
 ### Fixed
 - Release workflow: `tools/release_images.py` stopped with "metadata has no extra.application_offset", because pioarduino does not report that field. The app offset now comes from the `ota_0` partition when the metadata lacks it (and must still agree with it when present). 2.4.0 was released without binaries because of this.
 
@@ -18,6 +26,7 @@ All notable changes to this firmware. Versions follow semantic versioning, where
 - Motion `avg_brightness` (and therefore `brightness_min`, the night threshold) reads ~3 levels higher on the same scene: the luma now comes from the JPEG's own Y channel instead of an RGB565 round trip that dropped the low bits (measured on a real frame: 45.0 vs 41.6). The background model retrains after the update anyway.
 
 ### Added
+- Telegram `telegram_allowed_user_ids`: only the listed Telegram user ids may send commands (empty keeps the old behaviour; matters in group chats). UI field in Settings.
 - DC decoder fallback diagnostics: `/api/motion/debug` gains `fallback_last_ago_s`, `fallback_last_reason`, `fallback_last_line`, `fallback_last_marker`, `fallback_last_jpeg_bytes`, `fallback_last_w8/h8`, `fallback_last_exp_w8/h8`, `fallback_last_ncomp`, `fallback_last_sampling`, `fallback_last_dri` and `fallback_counts` (per reason); `/api/status` has the same with a `person_` prefix. They record why the decoder handed a frame to `jpg2rgb565` (the log line is rate-limited and rolls out). Decoding and logging are unchanged.
 - `/api/motion/debug`: `decoder` (`dc` or `jpg2rgb565`) and `decode_fallbacks` (frames the DC decoder could not handle since boot).
 - `/api/status`: person timing breakdown `person_decode_ms`, `person_preprocess_ms`, `person_dsp_ms`, `person_infer_ms` (the last two from Edge Impulse's own timers), plus `person_decoder` and `person_decode_fallbacks`. `person_inference_ms` keeps its meaning (total per frame). The `Perf:` log line gains `pd_decode=` `pd_pre=` `pd_dsp=` `pd_nn=`.
