@@ -5,6 +5,14 @@ All notable changes to this firmware. Versions follow semantic versioning, where
 
 ## [Unreleased]
 
+## [2.5.1] — 2026-12-12
+
+### Upgrading
+- Firmware only (`firmware.bin`); no filesystem image or settings change needed.
+
+### Added
+- `/api/status` reports `telegram_last_poll_code` and `telegram_poll_conflicts`, and the log says so when `getUpdates` answers HTTP 409. Telegram lets only one client read a bot's updates, so a camera and an A12 sharing one bot token silently steal each other's commands. `docs/A12_INTEGRATION.md` now explains why an A12-paired camera should keep its own Telegram off and how to use a group chat.
+
 ## [2.5.0] — 2026-12-07
 
 ### Upgrading
