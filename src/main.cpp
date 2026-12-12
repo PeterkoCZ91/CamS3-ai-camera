@@ -612,7 +612,11 @@ void setup() {
     // Telegram
     #ifdef INCLUDE_TELEGRAM
     telegramInit();
-    xTaskCreatePinnedToCoreWithCaps(telegramTask, "telegram", 8192, NULL, 2, NULL, 0,
+    // 16 kB, not 8: one getUpdates poll nests HTTPClient -> WiFiClientSecure -> the mbedTLS
+    // handshake on top of the poll's own locals, and 8 kB left 96 bytes at the point where
+    // the stack check killed the task (core dump 2026-12-12). The stack is in PSRAM, so the
+    // extra size costs no internal RAM. /api/status telegram_stack_min_free shows the margin.
+    xTaskCreatePinnedToCoreWithCaps(telegramTask, "telegram", 16384, NULL, 2, NULL, 0,
                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     logCapture("[%s] Telegram task created\n", TAG);
     #endif

@@ -5,6 +5,17 @@ All notable changes to this firmware. Versions follow semantic versioning, where
 
 ## [Unreleased]
 
+## [2.5.2] — 2026-12-12
+
+### Upgrading
+- Firmware only (`firmware.bin`); no filesystem image or settings change needed.
+
+### Fixed
+- **The Telegram task could overflow its stack and reset the camera.** One `getUpdates` poll nests `HTTPClient`, `WiFiClientSecure` and the mbedTLS handshake on top of the poll's own locals, and the 8 kB task stack had 96 bytes left when FreeRTOS's stack check fired (task `telegram`, reset reason `PANIC`; seen right after Telegram was switched on for the first time in a long while). The stack is now 16 kB (it lives in PSRAM, so no internal RAM is used) and the poll's command buffer is static instead of on the stack.
+
+### Added
+- `/api/status` reports `telegram_stack_min_free`, the lowest free stack the Telegram task has had, in bytes.
+
 ## [2.5.1] — 2026-12-12
 
 ### Upgrading

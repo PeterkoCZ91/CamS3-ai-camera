@@ -1222,6 +1222,7 @@ The same breakdown is in the serial/`/log` `Perf:` line as
 | `telegram_uploading` | bool | **stub**, always `false` |
 | `telegram_sent`, `telegram_fail`, `telegram_drops` | int | **stub**, always `0` — no counters are wired to the Telegram task |
 | `telegram_last_poll_code` | int | HTTP status of the last `getUpdates` poll (`0` = none yet or no connection; `200` = healthy). *Since 2.5.1* |
+| `telegram_stack_min_free` | int | Lowest free stack of the Telegram task so far, in bytes (high-water mark; `0` until the task has run). Each poll nests a TLS handshake, so keep this above ~2000. *Since 2.5.2* |
 | `telegram_poll_conflicts` | int | HTTP 409 answers since boot. Non-zero means another client reads the same bot token (typically an A12): commands get split between the two. See `docs/A12_INTEGRATION.md`, "Telegram with A12". *Since 2.5.1* |
 
 `telegram_connected` means only "token and chat id are configured", not that Telegram is reachable; use `telegram_last_poll_code` for that.

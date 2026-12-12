@@ -311,6 +311,10 @@ static volatile uint32_t pollConflicts = 0;
 int telegramLastPollCode() { return lastPollCode; }
 uint32_t telegramPollConflicts() { return pollConflicts; }
 
+// Lowest free stack the Telegram task has had, in bytes (0 until it has run once).
+static volatile uint32_t stackMinFree = 0;
+uint32_t telegramStackMinFree() { return stackMinFree; }
+
 bool isTelegramConnected() {
     return appConfig.telegram.bot_token.length() > 0 &&
            appConfig.telegram.chat_id.length() > 0;
@@ -774,7 +778,9 @@ static int checkTelegramUpdates(bool discardOnly = false) {
         char cmd[32];
         char args[128];
     };
-    PendingCmd cmds[5];
+    // static: this function only ever runs on the Telegram task, and 840 bytes of
+    // it used to sit on a stack that a TLS handshake already needs almost entirely.
+    static PendingCmd cmds[5];
     int ncmds = 0;
     int seen = 0;
 
@@ -1067,6 +1073,7 @@ void telegramTask(void* param) {
 
     while (true) {
         esp_task_wdt_reset();
+        stackMinFree = uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t);
         if (!appConfig.telegram.enabled || !isTelegramConnected()) {
             // Disabled: drop whatever is queued so the PSRAM copies are not held forever.
             TelegramMessage dead;

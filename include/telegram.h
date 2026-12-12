@@ -24,6 +24,10 @@ bool isTelegramConnected();
 int telegramLastPollCode();         // HTTP status of the last getUpdates (0 = none yet / no connection)
 uint32_t telegramPollConflicts();   // number of HTTP 409 answers since boot
 
+// Lowest free stack of the Telegram task so far, in bytes (high-water mark). The task
+// nests a TLS handshake inside every poll, so this is the number to watch.
+uint32_t telegramStackMinFree();
+
 // Active hours helper
 bool isWithinActiveHours();
 

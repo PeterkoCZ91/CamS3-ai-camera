@@ -561,6 +561,7 @@ static String buildStatusJson() {
     doc["telegram_drops"] = 0;
     doc["telegram_last_poll_code"] = telegramLastPollCode();
     doc["telegram_poll_conflicts"] = telegramPollConflicts();
+    doc["telegram_stack_min_free"] = telegramStackMinFree();
 
     // SD card status
     #ifdef INCLUDE_SD_CARD
