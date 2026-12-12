@@ -312,6 +312,9 @@ user with no serial console would be locked out of their own camera.
   encrypted in NVS and never returned by the API (`telegram_token_set` /
   `telegram_chat_id_set` report presence only). Read `docs/known_issues.md` §4 for
   the TLS trade-off before you use it.
+  If an A12 is paired with this camera, leave the camera's Telegram off: A12
+  runs the bot, and two readers of one bot token steal each other's commands (see
+  `docs/A12_INTEGRATION.md`, "Telegram with A12").
 * **MQTT** — broker address, port, credentials and topic prefix in Settings. For
   validated TLS, put your CA in `data/ca.pem` and re-run `pio run -t uploadfs`;
   without it, TLS falls back to unvalidated.

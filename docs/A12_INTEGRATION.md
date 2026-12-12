@@ -149,6 +149,36 @@ Both thresholds are runtime-configurable (`POST /api/settings` →
 camera handles alone. Push `person_confident_threshold` to 1.0 and the camera never
 notifies by itself — every decision is A12's.
 
+## Telegram with A12: one bot, one command reader
+
+Telegram lets only **one** client read a bot's updates (`getUpdates`). A12 already
+runs the bot (`/foto`, `/status`, `/unlock`, `/lock`, `/mute`, ... and the
+notifications), so with A12 paired **leave the camera's own Telegram switched off**
+(`telegram_enabled: false`). If both use the same bot token they steal each other's
+commands: whichever polls first consumes the update, and the other side sees
+nothing, not even an error. Use the camera's Telegram only when no A12 is in the
+picture, or give it a separate bot.
+
+Sending to a group chat so several people get the same notifications and can
+control the system:
+
+1. Create the group, add the bot and everybody who should have access.
+2. Get the group id: it is negative (`-123456789`, or `-100...` for a supergroup;
+   a basic group that is upgraded to a supergroup **changes its id**). In Telegram
+   Web it is the number after `#` in the address bar.
+3. Set it as the chat id on **A12** (`TELEGRAM_CHAT_ID` in `config.env`). A12
+   accepts commands only from chats in that list, so the group id must be there,
+   otherwise its log shows `Unauthorized Telegram access attempt rejected` for
+   every command from the group.
+4. **Recreate** the A12 container: `docker compose up -d --force-recreate`.
+   `docker restart` keeps the environment the container was created with and does
+   **not** re-read `env_file`, so the old chat id stays active and the new group
+   still gets rejected.
+
+Everybody in the group can then send commands. The camera itself has an optional
+`telegram_allowed_user_ids` allow-list (`docs/API.md`) for the case where it runs
+its own bot in a group.
+
 ## MQTT
 
 Set `mqtt_enabled`, `mqtt_server`, `mqtt_port`, optional `mqtt_user`/`mqtt_pass` and

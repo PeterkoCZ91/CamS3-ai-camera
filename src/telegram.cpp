@@ -305,6 +305,12 @@ bool isWithinActiveHours() {
     return (hour >= start || hour <= end);  // overnight wrap
 }
 
+// getUpdates diagnostics (see telegram.h). Written only by the Telegram task.
+static volatile int      lastPollCode  = 0;
+static volatile uint32_t pollConflicts = 0;
+int telegramLastPollCode() { return lastPollCode; }
+uint32_t telegramPollConflicts() { return pollConflicts; }
+
 bool isTelegramConnected() {
     return appConfig.telegram.bot_token.length() > 0 &&
            appConfig.telegram.chat_id.length() > 0;
@@ -782,7 +788,16 @@ static int checkTelegramUpdates(bool discardOnly = false) {
         tgPrepHttp(http);
 
         int code = http.GET();
+        lastPollCode = code;
         if (code != 200) {
+            if (code == 409) {
+                // Another client is reading this bot's updates (e.g. an A12 with the
+                // same token): commands are being split between the two readers.
+                // Log the first one and then every 20th so the log is not flooded.
+                if ((pollConflicts++ % 20) == 0)
+                    logCapture("[%s] getUpdates 409: another client polls this bot token "
+                               "(A12?). Use a separate bot or turn one reader off.\n", TAG);
+            }
             http.end();
             return 0;
         }

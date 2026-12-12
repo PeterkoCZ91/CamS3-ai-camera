@@ -18,6 +18,12 @@ bool telegramSendPhoto(const uint8_t* jpeg, size_t len, const char* caption);
 // Check if Telegram is configured (token + chat_id set)
 bool isTelegramConnected();
 
+// getUpdates diagnostics. Telegram lets only one client read a bot's updates, so a
+// second reader (typically an A12 using the same token) makes polls fail with
+// HTTP 409 or steals commands silently. These feed /api/status so that is visible.
+int telegramLastPollCode();         // HTTP status of the last getUpdates (0 = none yet / no connection)
+uint32_t telegramPollConflicts();   // number of HTTP 409 answers since boot
+
 // Active hours helper
 bool isWithinActiveHours();
 
